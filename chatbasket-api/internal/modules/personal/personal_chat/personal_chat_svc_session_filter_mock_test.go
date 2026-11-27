@@ -182,7 +182,7 @@ func TestGetPendingMessagesHandler_BlockFiltering(t *testing.T) {
 	nowTime := time.Now()
 
 	rows := pgxmock.NewRows([]string{
-		"id", "chat_id", "sender_id", "recipient_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id", "file_id", "file_name",
 		"file_size", "file_mime_type", "file_token_id", "file_token_secret",
 		"file_token_expiry", "thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
@@ -190,23 +190,22 @@ func TestGetPendingMessagesHandler_BlockFiltering(t *testing.T) {
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts",
 		"expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}).AddRow(
-		uuid.New(), uuid.New(), senderA, userID,
+		uuid.New(), uuid.New(), senderA, userID, uuid.New(),
 		msgAContent, msgAType, nil, nil, nil,
 		nil, nil, nil, nil,
 		nil, nil, nil, nil,
 		false, false, false,
 		false, false, int32(0),
-		nowTime.Add(1*time.Hour), nowTime, nowTime, false, false, nil, uuid.New(),
+		nowTime.Add(1*time.Hour), nowTime, nowTime, false, false, nil,
 	).AddRow(
-		uuid.New(), uuid.New(), senderB, userID,
+		uuid.New(), uuid.New(), senderB, userID, uuid.New(),
 		msgBContent, msgBType, nil, nil, nil,
 		nil, nil, nil, nil,
 		nil, nil, nil, nil,
 		false, false, false,
 		false, false, int32(0),
-		nowTime.Add(1*time.Hour), nowTime.Add(1*time.Second), nowTime, false, false, nil, uuid.New(),
+		nowTime.Add(1*time.Hour), nowTime.Add(1*time.Second), nowTime, false, false, nil,
 	)
 
 	// Recipient stream: fetched up to maxTotalCapacity (2x limit) with a nil
@@ -219,7 +218,7 @@ func TestGetPendingMessagesHandler_BlockFiltering(t *testing.T) {
 	mockPool.ExpectQuery("SELECT (.+) FROM messages").
 		WithArgs(userID, int32(200), sessionCreatedAt, (*time.Time)(nil), (*uuid.UUID)(nil)).
 		WillReturnRows(pgxmock.NewRows([]string{
-			"id", "chat_id", "sender_id", "recipient_id",
+			"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 			"content", "message_type", "reply_to_message_id", "file_id", "file_name",
 			"file_size", "file_mime_type", "file_token_id", "file_token_secret",
 			"file_token_expiry", "thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
@@ -227,7 +226,6 @@ func TestGetPendingMessagesHandler_BlockFiltering(t *testing.T) {
 			"deleted_by_sender", "deleted_by_recipient", "delivery_attempts",
 			"expires_at", "created_at", "updated_at",
 			"read_by_recipient", "read_acked_by_sender", "read_at",
-			"sender_session_id",
 		}))
 
 	ctx := context.Background()

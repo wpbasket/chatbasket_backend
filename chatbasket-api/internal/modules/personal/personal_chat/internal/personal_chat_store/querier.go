@@ -24,7 +24,7 @@ type Querier interface {
 	// ===========================================
 	// Clears the last message preview for a specific participant across all matching chats (used by batch Delete for Me).
 	// Only fires for chats where last_message_id matches any of the deleted messages.
-	ClearLastMessageForParticipantBatch(ctx context.Context, arg ClearLastMessageForParticipantBatchParams) (int64, error)
+	ClearLastMessageForParticipantBatch(ctx context.Context, arg ClearLastMessageForParticipantBatchParams) error
 	ClearMessagesFileFieldsBatch(ctx context.Context, messageIds []uuid.UUID) error
 	ConsumeSyncAction(ctx context.Context, id uuid.UUID) error
 	// ===========================================
@@ -43,7 +43,7 @@ type Querier interface {
 	// Sync Action Operations
 	// ===========================================
 	CreateSyncAction(ctx context.Context, arg CreateSyncActionParams) (MessageSyncAction, error)
-	CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) (int64, error)
+	CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) error
 	// Bounded cleanup batch: deletes no-file messages in chats between blocked users.
 	// Controlled from Go with a batch_size parameter and a time budget.
 	DeleteBlockedUserMessagesWithoutFilesBatch(ctx context.Context, batchSize int32) (int64, error)
@@ -113,8 +113,8 @@ type Querier interface {
 	// Acquires exclusive row-level locks on all chats involving the user to prevent concurrent message writes during account deletion
 	LockUserChatsForUpdate(ctx context.Context, participant1ID uuid.UUID) ([]uuid.UUID, error)
 	MarkMessagesAsRead(ctx context.Context, arg MarkMessagesAsReadParams) ([]MarkMessagesAsReadRow, error)
-	MarkMessagesDeletedByRecipientBatch(ctx context.Context, arg MarkMessagesDeletedByRecipientBatchParams) (int64, error)
-	MarkMessagesDeletedBySenderBatch(ctx context.Context, arg MarkMessagesDeletedBySenderBatchParams) (int64, error)
+	MarkMessagesDeletedByRecipientBatch(ctx context.Context, arg MarkMessagesDeletedByRecipientBatchParams) ([]MarkMessagesDeletedByRecipientBatchRow, error)
+	MarkMessagesDeletedBySenderBatch(ctx context.Context, arg MarkMessagesDeletedBySenderBatchParams) ([]MarkMessagesDeletedBySenderBatchRow, error)
 	MarkMessagesDeliveredToRecipientBatch(ctx context.Context, arg MarkMessagesDeliveredToRecipientBatchParams) ([]MarkMessagesDeliveredToRecipientBatchRow, error)
 	MarkMessagesDeliveredToRecipientPrimaryBatch(ctx context.Context, arg MarkMessagesDeliveredToRecipientPrimaryBatchParams) ([]MarkMessagesDeliveredToRecipientPrimaryBatchRow, error)
 	// Scoped by the caller's sender_id and the IDs only, so the rows may come from

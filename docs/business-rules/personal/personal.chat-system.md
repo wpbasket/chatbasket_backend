@@ -351,7 +351,7 @@ Relay for cross-device synchronization of unsend and delete-for-me actions. Thes
 - `id` (UUID, Primary Key) — Sync action identifier
 - `user_id` (UUID, NOT NULL) — The user whose Primary device should receive this action, references users(id)
 - `action_type` (TEXT, NOT NULL) — One of: `unsend`, `delete_for_me`
-- `payload` (JSONB, NOT NULL) — Action-specific data (`messageIds`, and `chatId` for `unsend`)
+- `payload` (JSONB, NOT NULL) — Action-specific data (`messageIds`, plus `chatId` for `unsend` and for existing/expired `delete_for_me` rows; `chatId` is omitted only for already-purged `delete_for_me` IDs)
 - `delivered_to_primary` (BOOLEAN, NOT NULL, DEFAULT FALSE) — Whether the Primary device has acknowledged this action
 - `created_at` (TIMESTAMPTZ, NOT NULL) — Record creation timestamp
 - `updated_at` (TIMESTAMPTZ, NOT NULL) — Record last update timestamp

@@ -238,7 +238,7 @@ func TestSendMessage_RevisionStaleness_AcceptsCurrentRevision(t *testing.T) {
 	)
 
 	// CreateMessage mock — returns a valid Message row
-	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id",
+	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -247,11 +247,10 @@ func TestSendMessage_RevisionStaleness_AcceptsCurrentRevision(t *testing.T) {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 	mockPool.ExpectQuery(`INSERT INTO.*messages`).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(
 		pgxmock.NewRows(msgCols).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"Hello", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -260,7 +259,6 @@ func TestSendMessage_RevisionStaleness_AcceptsCurrentRevision(t *testing.T) {
 			true,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 
@@ -345,7 +343,7 @@ func TestSendMessage_RevisionStaleness_AcceptsZeroRevision(t *testing.T) {
 		),
 	)
 
-	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id",
+	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -354,11 +352,10 @@ func TestSendMessage_RevisionStaleness_AcceptsZeroRevision(t *testing.T) {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 	mockPool.ExpectQuery(`INSERT INTO.*messages`).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(
 		pgxmock.NewRows(msgCols).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"Hello", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -367,7 +364,6 @@ func TestSendMessage_RevisionStaleness_AcceptsZeroRevision(t *testing.T) {
 			true,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 	mockPool.ExpectExec(`INSERT INTO message_history`).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))

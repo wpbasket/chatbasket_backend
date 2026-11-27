@@ -79,7 +79,7 @@ func (q *Queries) CleanupSyncActionsForBlockedUsersBatch(ctx context.Context, ba
 	return result.RowsAffected(), nil
 }
 
-const clearLastMessageForParticipantBatch = `-- name: ClearLastMessageForParticipantBatch :execrows
+const clearLastMessageForParticipantBatch = `-- name: ClearLastMessageForParticipantBatch :exec
 
 UPDATE chats
 SET
@@ -114,12 +114,9 @@ type ClearLastMessageForParticipantBatchParams struct {
 // ===========================================
 // Clears the last message preview for a specific participant across all matching chats (used by batch Delete for Me).
 // Only fires for chats where last_message_id matches any of the deleted messages.
-func (q *Queries) ClearLastMessageForParticipantBatch(ctx context.Context, arg ClearLastMessageForParticipantBatchParams) (int64, error) {
-	result, err := q.db.Exec(ctx, clearLastMessageForParticipantBatch, arg.UserID, arg.MessageIds)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) ClearLastMessageForParticipantBatch(ctx context.Context, arg ClearLastMessageForParticipantBatchParams) error {
+	_, err := q.db.Exec(ctx, clearLastMessageForParticipantBatch, arg.UserID, arg.MessageIds)
+	return err
 }
 
 const clearMessagesFileFieldsBatch = `-- name: ClearMessagesFileFieldsBatch :exec
@@ -483,7 +480,7 @@ func (q *Queries) CreateSyncAction(ctx context.Context, arg CreateSyncActionPara
 	return i, err
 }
 
-const createSyncActionsBatch = `-- name: CreateSyncActionsBatch :execrows
+const createSyncActionsBatch = `-- name: CreateSyncActionsBatch :exec
 INSERT INTO message_sync_actions (
     id,
     user_id,
@@ -496,23 +493,20 @@ SELECT
     gen_random_uuid(),
     $1,
     'delete_for_me',
-    jsonb_build_object('messageIds', jsonb_build_array(unnested_id::text)),
+    raw_payload::jsonb,
     now(),
     now()
-FROM unnest($2::uuid[]) AS unnested_id
+FROM unnest($2::text[]) AS raw_payload
 `
 
 type CreateSyncActionsBatchParams struct {
-	UserID     uuid.UUID   `json:"user_id"`
-	MessageIds []uuid.UUID `json:"message_ids"`
+	UserID   uuid.UUID `json:"user_id"`
+	Payloads []string  `json:"payloads"`
 }
 
-func (q *Queries) CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) (int64, error) {
-	result, err := q.db.Exec(ctx, createSyncActionsBatch, arg.UserID, arg.MessageIds)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) error {
+	_, err := q.db.Exec(ctx, createSyncActionsBatch, arg.UserID, arg.Payloads)
+	return err
 }
 
 const deleteBlockedUserMessagesWithoutFilesBatch = `-- name: DeleteBlockedUserMessagesWithoutFilesBatch :execrows
@@ -2097,7 +2091,7 @@ func (q *Queries) MarkMessagesAsRead(ctx context.Context, arg MarkMessagesAsRead
 	return items, nil
 }
 
-const markMessagesDeletedByRecipientBatch = `-- name: MarkMessagesDeletedByRecipientBatch :execrows
+const markMessagesDeletedByRecipientBatch = `-- name: MarkMessagesDeletedByRecipientBatch :many
 UPDATE messages
 SET
     deleted_by_recipient = TRUE,
@@ -2107,6 +2101,7 @@ WHERE
     id = ANY($1::uuid[])
     AND recipient_id = $2
     AND deleted_by_recipient = FALSE
+RETURNING id, chat_id, sender_id, recipient_id, file_id, delivered_to_recipient_primary, synced_to_sender_primary, read_by_recipient, read_acked_by_sender
 `
 
 type MarkMessagesDeletedByRecipientBatchParams struct {
@@ -2114,15 +2109,49 @@ type MarkMessagesDeletedByRecipientBatchParams struct {
 	RecipientID uuid.UUID   `json:"recipient_id"`
 }
 
-func (q *Queries) MarkMessagesDeletedByRecipientBatch(ctx context.Context, arg MarkMessagesDeletedByRecipientBatchParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markMessagesDeletedByRecipientBatch, arg.MessageIds, arg.RecipientID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type MarkMessagesDeletedByRecipientBatchRow struct {
+	ID                          uuid.UUID `json:"id"`
+	ChatID                      uuid.UUID `json:"chat_id"`
+	SenderID                    uuid.UUID `json:"sender_id"`
+	RecipientID                 uuid.UUID `json:"recipient_id"`
+	FileID                      *string   `json:"file_id"`
+	DeliveredToRecipientPrimary bool      `json:"delivered_to_recipient_primary"`
+	SyncedToSenderPrimary       bool      `json:"synced_to_sender_primary"`
+	ReadByRecipient             bool      `json:"read_by_recipient"`
+	ReadAckedBySender           bool      `json:"read_acked_by_sender"`
 }
 
-const markMessagesDeletedBySenderBatch = `-- name: MarkMessagesDeletedBySenderBatch :execrows
+func (q *Queries) MarkMessagesDeletedByRecipientBatch(ctx context.Context, arg MarkMessagesDeletedByRecipientBatchParams) ([]MarkMessagesDeletedByRecipientBatchRow, error) {
+	rows, err := q.db.Query(ctx, markMessagesDeletedByRecipientBatch, arg.MessageIds, arg.RecipientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MarkMessagesDeletedByRecipientBatchRow
+	for rows.Next() {
+		var i MarkMessagesDeletedByRecipientBatchRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChatID,
+			&i.SenderID,
+			&i.RecipientID,
+			&i.FileID,
+			&i.DeliveredToRecipientPrimary,
+			&i.SyncedToSenderPrimary,
+			&i.ReadByRecipient,
+			&i.ReadAckedBySender,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markMessagesDeletedBySenderBatch = `-- name: MarkMessagesDeletedBySenderBatch :many
 UPDATE messages
 SET
     deleted_by_sender = TRUE,
@@ -2132,6 +2161,7 @@ WHERE
     id = ANY($1::uuid[])
     AND sender_id = $2
     AND deleted_by_sender = FALSE
+RETURNING id, chat_id, sender_id, recipient_id, file_id, delivered_to_recipient_primary, synced_to_sender_primary, read_by_recipient, read_acked_by_sender
 `
 
 type MarkMessagesDeletedBySenderBatchParams struct {
@@ -2139,12 +2169,46 @@ type MarkMessagesDeletedBySenderBatchParams struct {
 	SenderID   uuid.UUID   `json:"sender_id"`
 }
 
-func (q *Queries) MarkMessagesDeletedBySenderBatch(ctx context.Context, arg MarkMessagesDeletedBySenderBatchParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markMessagesDeletedBySenderBatch, arg.MessageIds, arg.SenderID)
+type MarkMessagesDeletedBySenderBatchRow struct {
+	ID                          uuid.UUID `json:"id"`
+	ChatID                      uuid.UUID `json:"chat_id"`
+	SenderID                    uuid.UUID `json:"sender_id"`
+	RecipientID                 uuid.UUID `json:"recipient_id"`
+	FileID                      *string   `json:"file_id"`
+	DeliveredToRecipientPrimary bool      `json:"delivered_to_recipient_primary"`
+	SyncedToSenderPrimary       bool      `json:"synced_to_sender_primary"`
+	ReadByRecipient             bool      `json:"read_by_recipient"`
+	ReadAckedBySender           bool      `json:"read_acked_by_sender"`
+}
+
+func (q *Queries) MarkMessagesDeletedBySenderBatch(ctx context.Context, arg MarkMessagesDeletedBySenderBatchParams) ([]MarkMessagesDeletedBySenderBatchRow, error) {
+	rows, err := q.db.Query(ctx, markMessagesDeletedBySenderBatch, arg.MessageIds, arg.SenderID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []MarkMessagesDeletedBySenderBatchRow
+	for rows.Next() {
+		var i MarkMessagesDeletedBySenderBatchRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChatID,
+			&i.SenderID,
+			&i.RecipientID,
+			&i.FileID,
+			&i.DeliveredToRecipientPrimary,
+			&i.SyncedToSenderPrimary,
+			&i.ReadByRecipient,
+			&i.ReadAckedBySender,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markMessagesDeliveredToRecipientBatch = `-- name: MarkMessagesDeliveredToRecipientBatch :many

@@ -2402,22 +2402,40 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	var eligibleMsgIDs []uuid.UUID
 	var senderMsgIDs []uuid.UUID
 	var recipientMsgIDs []uuid.UUID
-	var senderCandidatesToClean []personal_chat_store.Message
-	var recipientCandidatesToClean []personal_chat_store.Message
+	var messagesToClean []personal_chat_store.Message
+	appendCleanCandidate := func(id, chatID, senderID, recipientID uuid.UUID, fileID *string, delivPrimary, syncPrimary, readBy, readAck bool) {
+		if delivPrimary && syncPrimary {
+			messagesToClean = append(messagesToClean, personal_chat_store.Message{
+				ID:                          id,
+				ChatID:                      chatID,
+				SenderID:                    senderID,
+				RecipientID:                 recipientID,
+				FileID:                      fileID,
+				DeliveredToRecipientPrimary: delivPrimary,
+				SyncedToSenderPrimary:       syncPrimary,
+				ReadByRecipient:             readBy,
+				ReadAckedBySender:           readAck,
+			})
+		}
+	}
 
-	var expiredMsgIDs []uuid.UUID
-	var nonExistentMsgIDs []uuid.UUID
-	var nonExistentSSEIDs []string
+	var nonExistentIDs []string
 
 	chatMap := make(map[uuid.UUID][]string)
 	var chatOrder []uuid.UUID
+	appendChatMsg := func(chatID uuid.UUID, msgID string) {
+		if _, ok := chatMap[chatID]; !ok {
+			chatMap[chatID] = nil
+			chatOrder = append(chatOrder, chatID)
+		}
+		chatMap[chatID] = append(chatMap[chatID], msgID)
+	}
 
 	for _, id := range uniqueIDs {
 		row, exists := existingMap[id]
 		if !exists {
 			// Category 4: Non-existent / Purged from relay
-			nonExistentMsgIDs = append(nonExistentMsgIDs, id)
-			nonExistentSSEIDs = append(nonExistentSSEIDs, id.String())
+			nonExistentIDs = append(nonExistentIDs, id.String())
 			continue
 		}
 
@@ -2429,25 +2447,11 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 			continue
 		}
 
-		msgStore := personal_chat_store.Message{
-			ID:                          row.ID,
-			ChatID:                      row.ChatID,
-			SenderID:                    row.SenderID,
-			RecipientID:                 row.RecipientID,
-			FileID:                      row.FileID,
-			DeliveredToRecipientPrimary: row.DeliveredToRecipientPrimary,
-			SyncedToSenderPrimary:       row.SyncedToSenderPrimary,
-			ReadByRecipient:             row.ReadByRecipient,
-			ReadAckedBySender:           row.ReadAckedBySender,
-		}
-
 		if (isSender && row.DeletedBySender) || (isRecipient && row.DeletedByRecipient) {
 			// Category 2: Already True -> skip DB updates, sync actions, and SSE.
 			// BUT: participate in relay cleanup if delivery/sync criteria are satisfied!
-			if isSender && row.DeliveredToRecipientPrimary {
-				senderCandidatesToClean = append(senderCandidatesToClean, msgStore)
-			} else if isRecipient && row.SyncedToSenderPrimary {
-				recipientCandidatesToClean = append(recipientCandidatesToClean, msgStore)
+			if (isSender && row.DeliveredToRecipientPrimary) || (isRecipient && row.SyncedToSenderPrimary) {
+				appendCleanCandidate(row.ID, row.ChatID, row.SenderID, row.RecipientID, row.FileID, row.DeliveredToRecipientPrimary, row.SyncedToSenderPrimary, row.ReadByRecipient, row.ReadAckedBySender)
 			}
 			continue
 		}
@@ -2456,12 +2460,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 		// but STILL create a sync action if caller is secondary (!isPrimary), and emit SSE.
 		isExpired := !row.ExpiresAt.IsZero() && now.After(row.ExpiresAt)
 		if isExpired {
-			expiredMsgIDs = append(expiredMsgIDs, row.ID)
-			if _, ok := chatMap[row.ChatID]; !ok {
-				chatMap[row.ChatID] = nil
-				chatOrder = append(chatOrder, row.ChatID)
-			}
-			chatMap[row.ChatID] = append(chatMap[row.ChatID], row.ID.String())
+			appendChatMsg(row.ChatID, row.ID.String())
 			continue
 		}
 
@@ -2469,35 +2468,47 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 			// Category 1: Newly Eligible (Sender)
 			senderMsgIDs = append(senderMsgIDs, row.ID)
 			eligibleMsgIDs = append(eligibleMsgIDs, row.ID)
-			if _, ok := chatMap[row.ChatID]; !ok {
-				chatMap[row.ChatID] = nil
-				chatOrder = append(chatOrder, row.ChatID)
-			}
-			chatMap[row.ChatID] = append(chatMap[row.ChatID], row.ID.String())
-
-			if row.DeliveredToRecipientPrimary {
-				senderCandidatesToClean = append(senderCandidatesToClean, msgStore)
-			}
+			appendChatMsg(row.ChatID, row.ID.String())
 		} else { // isRecipient
 			// Category 1: Newly Eligible (Recipient)
 			recipientMsgIDs = append(recipientMsgIDs, row.ID)
 			eligibleMsgIDs = append(eligibleMsgIDs, row.ID)
-			if _, ok := chatMap[row.ChatID]; !ok {
-				chatMap[row.ChatID] = nil
-				chatOrder = append(chatOrder, row.ChatID)
-			}
-			chatMap[row.ChatID] = append(chatMap[row.ChatID], row.ID.String())
+			appendChatMsg(row.ChatID, row.ID.String())
+		}
+	}
 
-			if row.SyncedToSenderPrimary {
-				recipientCandidatesToClean = append(recipientCandidatesToClean, msgStore)
+	// Build grouped sync action payloads (1 per chat + at most 1 for purged Category 4 IDs)
+	// before opening a DB transaction so we hold no tx during JSON marshaling and avoid
+	// redundant per-message rows or SQL re-joins against messages.
+	var syncPayloads []string
+	if !isPrimary && (len(chatOrder) > 0 || len(nonExistentIDs) > 0) {
+		entries := make([]SyncActionPayload, 0, len(chatOrder)+1)
+		for _, cID := range chatOrder {
+			entries = append(entries, SyncActionPayload{
+				MessageIDs: chatMap[cID],
+				ChatID:     cID.String(),
+			})
+		}
+		if len(nonExistentIDs) > 0 {
+			entries = append(entries, SyncActionPayload{
+				MessageIDs: nonExistentIDs,
+			})
+		}
+		syncPayloads = make([]string, 0, len(entries))
+		for _, entry := range entries {
+			b, marshalErr := json.Marshal(entry)
+			if marshalErr != nil {
+				log.Printf("[DeleteMessageForMe] Marshal sync action error: %v", marshalErr)
+				return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to prepare sync action")
 			}
+			syncPayloads = append(syncPayloads, string(b))
 		}
 	}
 
 	// 3. DB Transaction Phase:
 	// Clear chat preview, mark soft deleted, and insert secondary sync actions atomically in one transaction.
 	// If any step fails, the entire transaction rolls back, preserving database and sync consistency on retry.
-	needsTx := len(eligibleMsgIDs) > 0 || (!isPrimary && (len(nonExistentMsgIDs) > 0 || len(expiredMsgIDs) > 0))
+	needsTx := len(eligibleMsgIDs) > 0 || len(syncPayloads) > 0
 	qtx := s.PostgresQueries
 	var tx pgx.Tx
 	if needsTx && s.Pool != nil {
@@ -2512,7 +2523,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	}
 
 	if len(eligibleMsgIDs) > 0 {
-		_, err = qtx.ClearLastMessageForParticipantBatch(ctx, personal_chat_store.ClearLastMessageForParticipantBatchParams{
+		err = qtx.ClearLastMessageForParticipantBatch(ctx, personal_chat_store.ClearLastMessageForParticipantBatchParams{
 			UserID:     userID.UuidUserId,
 			MessageIds: eligibleMsgIDs,
 		})
@@ -2523,7 +2534,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	}
 
 	if len(senderMsgIDs) > 0 {
-		_, err = qtx.MarkMessagesDeletedBySenderBatch(ctx, personal_chat_store.MarkMessagesDeletedBySenderBatchParams{
+		updatedSenderRows, err := qtx.MarkMessagesDeletedBySenderBatch(ctx, personal_chat_store.MarkMessagesDeletedBySenderBatchParams{
 			MessageIds: senderMsgIDs,
 			SenderID:   userID.UuidUserId,
 		})
@@ -2531,10 +2542,13 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 			log.Printf("[DeleteMessageForMe] MarkMessagesDeletedBySenderBatch error: %v", err)
 			return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to mark messages deleted by sender")
 		}
+		for _, r := range updatedSenderRows {
+			appendCleanCandidate(r.ID, r.ChatID, r.SenderID, r.RecipientID, r.FileID, r.DeliveredToRecipientPrimary, r.SyncedToSenderPrimary, r.ReadByRecipient, r.ReadAckedBySender)
+		}
 	}
 
 	if len(recipientMsgIDs) > 0 {
-		_, err = qtx.MarkMessagesDeletedByRecipientBatch(ctx, personal_chat_store.MarkMessagesDeletedByRecipientBatchParams{
+		updatedRecipientRows, err := qtx.MarkMessagesDeletedByRecipientBatch(ctx, personal_chat_store.MarkMessagesDeletedByRecipientBatchParams{
 			MessageIds:  recipientMsgIDs,
 			RecipientID: userID.UuidUserId,
 		})
@@ -2542,29 +2556,23 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 			log.Printf("[DeleteMessageForMe] MarkMessagesDeletedByRecipientBatch error: %v", err)
 			return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to mark messages deleted by recipient")
 		}
+		for _, r := range updatedRecipientRows {
+			appendCleanCandidate(r.ID, r.ChatID, r.SenderID, r.RecipientID, r.FileID, r.DeliveredToRecipientPrimary, r.SyncedToSenderPrimary, r.ReadByRecipient, r.ReadAckedBySender)
+		}
 	}
 
-	// 4. If secondary session, insert sync actions in batch atomically within the same transaction:
-	// - For eligible messages whose DB update succeeded
-	// - For non-existent messages (purged from relay)
-	// - For expired messages in DB
-	// (Already-true and ineligible messages are strictly omitted)
-	if !isPrimary {
-		var syncActionMsgIDs []uuid.UUID
-		syncActionMsgIDs = append(syncActionMsgIDs, senderMsgIDs...)
-		syncActionMsgIDs = append(syncActionMsgIDs, recipientMsgIDs...)
-		syncActionMsgIDs = append(syncActionMsgIDs, nonExistentMsgIDs...)
-		syncActionMsgIDs = append(syncActionMsgIDs, expiredMsgIDs...)
-
-		if len(syncActionMsgIDs) > 0 {
-			_, err = qtx.CreateSyncActionsBatch(ctx, personal_chat_store.CreateSyncActionsBatchParams{
-				UserID:     userID.UuidUserId,
-				MessageIds: syncActionMsgIDs,
-			})
-			if err != nil {
-				log.Printf("[DeleteMessageForMe] CreateSyncActionsBatch error: %v", err)
-				return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action")
-			}
+	// 4. If secondary session, insert grouped sync actions atomically within the same transaction:
+	// - 1 action per chat carrying messageIds + chatId (Category 1 + Category 5 expired)
+	// - at most 1 action carrying messageIds without chatId (Category 4 purged)
+	// (Category 2 already-true and Category 3 ineligible messages are strictly omitted)
+	if len(syncPayloads) > 0 {
+		err = qtx.CreateSyncActionsBatch(ctx, personal_chat_store.CreateSyncActionsBatchParams{
+			UserID:   userID.UuidUserId,
+			Payloads: syncPayloads,
+		})
+		if err != nil {
+			log.Printf("[DeleteMessageForMe] CreateSyncActionsBatch error: %v", err)
+			return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action")
 		}
 	}
 
@@ -2577,10 +2585,6 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	}
 
 	// 5. Asynchronously clean up relay ONLY AFTER transaction committed successfully
-	var messagesToClean []personal_chat_store.Message
-	messagesToClean = append(messagesToClean, senderCandidatesToClean...)
-	messagesToClean = append(messagesToClean, recipientCandidatesToClean...)
-
 	if len(messagesToClean) > 0 {
 		go func(toClean []personal_chat_store.Message) {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -2592,15 +2596,11 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	}
 
 	// 6. Group for smart SSE broadcast (only reached if transaction succeeded):
-	// - Eligible messages grouped by ChatID
+	// - Eligible and expired messages grouped by ChatID
 	// - Non-existent messages grouped with ChatID: uuid.Nil
 	var groups []DeleteForMeGroup
 	for _, cID := range chatOrder {
-		var validIDsInChat []string
-		for _, mIDStr := range chatMap[cID] {
-			validIDsInChat = append(validIDsInChat, mIDStr)
-		}
-		if len(validIDsInChat) > 0 {
+		if validIDsInChat := chatMap[cID]; len(validIDsInChat) > 0 {
 			groups = append(groups, DeleteForMeGroup{
 				ChatID:     cID,
 				MessageIDs: validIDsInChat,
@@ -2608,10 +2608,10 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 		}
 	}
 
-	if len(nonExistentSSEIDs) > 0 {
+	if len(nonExistentIDs) > 0 {
 		groups = append(groups, DeleteForMeGroup{
 			ChatID:     uuid.Nil,
-			MessageIDs: nonExistentSSEIDs,
+			MessageIDs: nonExistentIDs,
 		})
 	}
 
@@ -2653,7 +2653,10 @@ func (s *chatService) GetSyncActionsHandler(ctx context.Context, payload *GetSyn
 	respActions := make([]*rpc_personal_chatv1.SyncAction, 0, len(actions))
 	for _, a := range actions {
 		var payloadObj SyncActionPayload
-		_ = json.Unmarshal(a.Payload, &payloadObj)
+		if unmarshalErr := json.Unmarshal(a.Payload, &payloadObj); unmarshalErr != nil {
+			log.Printf("[GetSyncActionsHandler] ERROR: Skipping malformed sync action %s: %v", a.ID, unmarshalErr)
+			continue
+		}
 		respActions = append(respActions, &rpc_personal_chatv1.SyncAction{
 			Id:         a.ID.String(),
 			UserId:     a.UserID.String(),

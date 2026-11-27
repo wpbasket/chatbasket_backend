@@ -280,7 +280,7 @@ WHERE
     id = ANY(sqlc.arg('message_ids')::uuid[]);
 
 
--- name: MarkMessagesDeletedBySenderBatch :execrows
+-- name: MarkMessagesDeletedBySenderBatch :many
 UPDATE messages
 SET
     deleted_by_sender = TRUE,
@@ -289,9 +289,10 @@ SET
 WHERE
     id = ANY(sqlc.arg('message_ids')::uuid[])
     AND sender_id = sqlc.arg('sender_id')
-    AND deleted_by_sender = FALSE;
+    AND deleted_by_sender = FALSE
+RETURNING id, chat_id, sender_id, recipient_id, file_id, delivered_to_recipient_primary, synced_to_sender_primary, read_by_recipient, read_acked_by_sender;
 
--- name: MarkMessagesDeletedByRecipientBatch :execrows
+-- name: MarkMessagesDeletedByRecipientBatch :many
 UPDATE messages
 SET
     deleted_by_recipient = TRUE,
@@ -300,7 +301,8 @@ SET
 WHERE
     id = ANY(sqlc.arg('message_ids')::uuid[])
     AND recipient_id = sqlc.arg('recipient_id')
-    AND deleted_by_recipient = FALSE;
+    AND deleted_by_recipient = FALSE
+RETURNING id, chat_id, sender_id, recipient_id, file_id, delivered_to_recipient_primary, synced_to_sender_primary, read_by_recipient, read_acked_by_sender;
 
 -- name: MarkMessagesAsRead :many
 UPDATE messages
@@ -666,7 +668,7 @@ VALUES ($1, $2, $3, $4, now())
 RETURNING
     *;
 
--- name: CreateSyncActionsBatch :execrows
+-- name: CreateSyncActionsBatch :exec
 INSERT INTO message_sync_actions (
     id,
     user_id,
@@ -679,10 +681,10 @@ SELECT
     gen_random_uuid(),
     sqlc.arg('user_id'),
     'delete_for_me',
-    jsonb_build_object('messageIds', jsonb_build_array(unnested_id::text)),
+    raw_payload::jsonb,
     now(),
     now()
-FROM unnest(sqlc.arg('message_ids')::uuid[]) AS unnested_id;
+FROM unnest(sqlc.arg('payloads')::text[]) AS raw_payload;
 
 -- name: GetPendingSyncActions :many
 SELECT *
@@ -701,7 +703,7 @@ DELETE FROM message_sync_actions WHERE id = $1;
 -- Per-Participant Preview Operations
 -- ===========================================
 
--- name: ClearLastMessageForParticipantBatch :execrows
+-- name: ClearLastMessageForParticipantBatch :exec
 -- Clears the last message preview for a specific participant across all matching chats (used by batch Delete for Me).
 -- Only fires for chats where last_message_id matches any of the deleted messages.
 UPDATE chats

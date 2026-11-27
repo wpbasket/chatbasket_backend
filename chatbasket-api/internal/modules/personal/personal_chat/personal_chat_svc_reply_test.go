@@ -17,7 +17,7 @@ import (
 )
 
 func replyMsgCols() []string {
-	return []string{"id", "chat_id", "sender_id", "recipient_id",
+	return []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -26,15 +26,14 @@ func replyMsgCols() []string {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 }
 
 func addStoredMessage(mock pgxmock.PgxPoolIface, msgID, chatID, senderID, recipientID uuid.UUID) {
 	now := time.Now()
 	mock.ExpectQuery(`SELECT (.+) FROM messages WHERE id =`).WithArgs(msgID).WillReturnRows(
 		pgxmock.NewRows(replyMsgCols()).AddRow(
-			msgID, chatID, senderID, recipientID,
+			msgID, chatID, senderID, recipientID, uuid.New(),
 			"orig-content", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -42,7 +41,6 @@ func addStoredMessage(mock pgxmock.PgxPoolIface, msgID, chatID, senderID, recipi
 			false, false, false,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 }
@@ -219,9 +217,9 @@ func TestSendMessage_WithValidReplyStoresID(t *testing.T) {
 	)
 	mock.ExpectQuery(`INSERT INTO.*messages`).WithArgs(messageID, chatID, senderID.UuidUserId, recipientID, "reply", "text", pgxmock.AnyArg(), true, sessionID, pgxmock.AnyArg(), &replyID).WillReturnRows(
 		pgxmock.NewRows(replyMsgCols()).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, sessionID,
 			"reply", "text", &replyID, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-			false, false, true, false, false, int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil, sessionID,
+			false, false, true, false, false, int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
 		),
 	)
 	mock.ExpectExec(`INSERT INTO message_history`).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
@@ -300,9 +298,9 @@ func TestSendMessage_WithNilUUIDReplyPersistsNull(t *testing.T) {
 	// The reply arg must be NULL (typed nil), never &uuid.Nil.
 	mock.ExpectQuery(`INSERT INTO.*messages`).WithArgs(messageID, chatID, senderID.UuidUserId, recipientID, "hi", "text", pgxmock.AnyArg(), true, sessionID, pgxmock.AnyArg(), (*uuid.UUID)(nil)).WillReturnRows(
 		pgxmock.NewRows(replyMsgCols()).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, sessionID,
 			"hi", "text", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-			false, false, true, false, false, int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil, sessionID,
+			false, false, true, false, false, int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
 		),
 	)
 	mock.ExpectExec(`INSERT INTO message_history`).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("INSERT", 1))
@@ -416,14 +414,14 @@ func TestSendMessage_IdempotentRetry_PreservesReplyID(t *testing.T) {
 	// Existing row carries a non-nil reply target.
 	mock.ExpectQuery(`SELECT (.+) FROM messages WHERE id =`).WithArgs(messageID).WillReturnRows(
 		pgxmock.NewRows(replyMsgCols()).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"reply", "text", &replyID,
 			nil, nil, nil, nil,
 			nil, nil, nil,
 			nil, nil, nil,
 			false, false, true,
 			false, false,
-			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil, uuid.New(),
+			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
 		),
 	)
 
@@ -477,14 +475,14 @@ func TestGetMessagesHandler_SurfacesReplyID(t *testing.T) {
 	)
 	mock.ExpectQuery(`SELECT (.+) FROM messages`).WithArgs(chatID, int32(50), sessionCreatedAt, userID, (*time.Time)(nil), (*uuid.UUID)(nil)).WillReturnRows(
 		pgxmock.NewRows(replyMsgCols()).AddRow(
-			messageID, chatID, otherID, userID,
+			messageID, chatID, otherID, userID, uuid.New(),
 			"cipher", "text", &replyID,
 			nil, nil, nil, nil,
 			nil, nil, nil,
 			nil, nil, nil,
 			false, false, false,
 			false, false,
-			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil, uuid.New(),
+			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
 		),
 	)
 
@@ -535,7 +533,7 @@ func TestGetPendingMessagesHandler_SurfacesReplyID(t *testing.T) {
 	}
 
 	msgCols := []string{
-		"id", "chat_id", "sender_id", "recipient_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id", "file_id", "file_name",
 		"file_size", "file_mime_type", "file_token_id", "file_token_secret",
 		"file_token_expiry", "thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
@@ -543,19 +541,18 @@ func TestGetPendingMessagesHandler_SurfacesReplyID(t *testing.T) {
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts",
 		"expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 	// Recipient stream: one reply-carrying message.
 	mockPool.ExpectQuery("SELECT (.+) FROM messages").
 		WithArgs(userID, int32(200), sessionCreatedAt, (*time.Time)(nil), (*uuid.UUID)(nil)).
 		WillReturnRows(pgxmock.NewRows(msgCols).AddRow(
-			uuid.New(), uuid.New(), sender, userID,
+			uuid.New(), uuid.New(), sender, userID, uuid.New(),
 			"reply cipher", "text", &replyID, nil, nil,
 			nil, nil, nil, nil,
 			nil, nil, nil, nil,
 			false, false, false,
 			false, false, int32(0),
-			nowTime.Add(1*time.Hour), nowTime, nowTime, false, false, nil, uuid.New(),
+			nowTime.Add(1*time.Hour), nowTime, nowTime, false, false, nil,
 		))
 
 	// Sender stream: empty.

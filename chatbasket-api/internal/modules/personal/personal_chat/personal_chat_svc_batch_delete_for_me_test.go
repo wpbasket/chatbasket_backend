@@ -3,6 +3,7 @@ package personal_chat
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -36,6 +37,20 @@ func deleteForMeBatchColumns() []string {
 	}
 }
 
+func deleteForMeReturningColumns() []string {
+	return []string{
+		"id",
+		"chat_id",
+		"sender_id",
+		"recipient_id",
+		"file_id",
+		"delivered_to_recipient_primary",
+		"synced_to_sender_primary",
+		"read_by_recipient",
+		"read_acked_by_sender",
+	}
+}
+
 var futureExpiry = time.Now().UTC().Add(24 * time.Hour)
 
 func TestDeleteMessageForMe_BatchExecutionPrimary(t *testing.T) {
@@ -64,14 +79,16 @@ func TestDeleteMessageForMe_BatchExecutionPrimary(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch (only for msg1Sender)
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg1Sender}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg1Sender, chatID, userID.UuidUserId, otherUserID, nil, true, true, false, false))
 
 	// 4. MarkMessagesDeletedByRecipientBatch (only for msg2Recipient)
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg2Recipient}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg2Recipient, chatID, otherUserID, userID.UuidUserId, nil, true, true, false, false))
 
 	// When isPrimary=true, CreateSyncActionsBatch must NOT be called.
 
@@ -111,19 +128,21 @@ func TestDeleteMessageForMe_BatchExecutionSecondary(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg1Sender}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg1Sender, chatID, userID.UuidUserId, otherUserID, nil, true, true, false, false))
 
 	// 4. MarkMessagesDeletedByRecipientBatch
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg2Recipient}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg2Recipient, chatID, otherUserID, userID.UuidUserId, nil, true, true, false, false))
 
-	// 5. CreateSyncActionsBatch (since isPrimary=false)
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(userID.UuidUserId, allIDs).
-		WillReturnResult(pgxmock.NewResult("INSERT", 2))
+	// 5. CreateSyncActionsBatch (since isPrimary=false) — grouped into 1 sync action per chat
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(userID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), msg1Sender.String(), msg2Recipient.String())}).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, userID, false)
 	require.NoError(t, err)
@@ -158,13 +177,15 @@ func TestDeleteMessageForMe_ConditionsNotMet_SkipsRelayCleanup(t *testing.T) {
 		WithArgs(userID.UuidUserId, allIDs).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg1Sender}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg1Sender, chatID, userID.UuidUserId, otherUserID, nil, false, true, false, false))
 
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg2Recipient}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg2Recipient, chatID, otherUserID, userID.UuidUserId, nil, true, false, false, false))
 
 	// Because conditions are NOT met (msg1 has DeliveredToRecipientPrimary=false, msg2 has SyncedToSenderPrimary=false),
 	// relay cleanup MUST NOT run.
@@ -263,14 +284,16 @@ func TestDeleteMessageForMe_SmartSseGrouping_FiltersAlreadyTrueAndIneligible(t *
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch for msg1
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg1EligibleChat1}, callerID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg1EligibleChat1, chatID1, callerID.UuidUserId, otherUser1, nil, true, true, false, false))
 
 	// 4. MarkMessagesDeletedByRecipientBatch for msg4
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msg4EligibleChat2}, callerID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msg4EligibleChat2, chatID2, otherUser2, callerID.UuidUserId, nil, true, true, false, false))
 
 	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, true)
 	require.NoError(t, err)
@@ -355,9 +378,9 @@ func TestDeleteMessageForMe_Category4_NonExistent_Secondary(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows(deleteForMeBatchColumns()))
 
 	// For Secondary session:
-	// - Sync action created for non-existent IDs
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(callerID.UuidUserId, []uuid.UUID{nonExistentID}).
+	// - Sync action created for non-existent IDs (chatId omitted)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{mustSyncPayload(t, "", nonExistentID.String())}).
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// - SSE broadcast emitted (ChatID = uuid.Nil)
@@ -401,13 +424,17 @@ func TestDeleteMessageForMe_All4Categories_MixedBatch(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. Mark deleted by sender only for cat1
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{cat1Eligible}, callerID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(cat1Eligible, chatID, callerID.UuidUserId, otherUser, nil, true, true, false, false))
 
-	// 4. Secondary session creates sync actions for cat1 + cat4 (NOT cat2, NOT cat3)
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(callerID.UuidUserId, []uuid.UUID{cat1Eligible, cat4NonExistent}).
+	// 4. Secondary session creates grouped sync actions for cat1 (with chatId) + cat4 (without chatId)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{
+			mustSyncPayload(t, chatID.String(), cat1Eligible.String()),
+			mustSyncPayload(t, "", cat4NonExistent.String()),
+		}).
 		WillReturnResult(pgxmock.NewResult("INSERT", 2))
 
 	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, false)
@@ -449,7 +476,7 @@ func TestDeleteMessageForMe_SenderBatchError_FailsTransactionAndAborts(t *testin
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch fails with DB error
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msgID}, userID.UuidUserId).
 		WillReturnError(errors.New("db connection failure"))
 
@@ -483,7 +510,7 @@ func TestDeleteMessageForMe_RecipientBatchError_FailsTransactionAndAborts(t *tes
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedByRecipientBatch fails
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msgID}, userID.UuidUserId).
 		WillReturnError(errors.New("db write failure"))
 
@@ -516,13 +543,14 @@ func TestDeleteMessageForMe_SyncActionError_FailsTransactionAndAborts(t *testing
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch succeeds
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{msgID}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msgID, chatID, userID.UuidUserId, otherUser, nil, true, true, false, false))
 
 	// 4. CreateSyncActionsBatch fails
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(userID.UuidUserId, []uuid.UUID{msgID}).
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(userID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), msgID.String())}).
 		WillReturnError(errors.New("sync actions db error"))
 
 	groups, delErr := svc.DeleteMessageForMe(context.Background(), []uuid.UUID{msgID}, userID, false)
@@ -557,9 +585,9 @@ func TestDeleteMessageForMe_ExpiredMessage_Secondary_CreatesSyncAction_ZeroDBWri
 	// ZERO calls to ClearLastMessageForParticipantBatch
 	// ZERO calls to MarkMessagesDeletedBySenderBatch or MarkMessagesDeletedByRecipientBatch
 
-	// Secondary session MUST create sync action
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(callerID.UuidUserId, []uuid.UUID{expiredMsgID}).
+	// Secondary session MUST create sync action carrying chatId
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), expiredMsgID.String())}).
 		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	groups, err := svc.DeleteMessageForMe(context.Background(), []uuid.UUID{expiredMsgID}, callerID, false)
@@ -634,14 +662,15 @@ func TestDeleteMessageForMe_MixedBatch_EligibleAndExpired(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch ONLY for eligMsgID
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{eligMsgID}, callerID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(eligMsgID, chatID, callerID.UuidUserId, otherUser, nil, true, true, false, false))
 
-	// 4. CreateSyncActionsBatch for BOTH eligMsgID and expiredMsgID (since secondary caller)
-	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::uuid\[\]\)`).
-		WithArgs(callerID.UuidUserId, []uuid.UUID{eligMsgID, expiredMsgID}).
-		WillReturnResult(pgxmock.NewResult("INSERT", 2))
+	// 4. CreateSyncActionsBatch combines eligMsgID and expiredMsgID into 1 grouped sync action for chatID
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), eligMsgID.String(), expiredMsgID.String())}).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, false)
 	require.NoError(t, err)
@@ -742,4 +771,246 @@ func TestDeleteMessageForMe_AlreadyTrue_SkipsRelayCleanup_WhenNotDelivered(t *te
 
 	err = mock.ExpectationsWereMet()
 	require.NoError(t, err)
+}
+
+func TestDeleteMessageForMe_NewlyEligible_TriggersRelayCleanup_WhenPrimaryFlagFlippedInBatch(t *testing.T) {
+	mock, svc := newChatMockSvc(t, true)
+
+	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	otherUser := uuid.New()
+	chatID := uuid.New()
+
+	// Sender sent from secondary (SyncedToSenderPrimary=false), recipient primary already delivered (true).
+	msgSenderFlip := uuid.New()
+	// Recipient primary hasn't delivered yet (DeliveredToRecipientPrimary=false), sender primary already synced (true).
+	msgRecipFlip := uuid.New()
+	allIDs := []uuid.UUID{msgSenderFlip, msgRecipFlip}
+
+	safeBuf := &safeLogBuffer{}
+	origOutput := log.Writer()
+	log.SetOutput(safeBuf)
+	defer log.SetOutput(origOutput)
+
+	rows := pgxmock.NewRows(deleteForMeBatchColumns()).
+		AddRow(msgSenderFlip, chatID, callerID.UuidUserId, otherUser, nil, true, false, false, false, false, false, futureExpiry).
+		AddRow(msgRecipFlip, chatID, otherUser, callerID.UuidUserId, nil, false, true, false, false, false, false, futureExpiry)
+	mock.ExpectQuery(`(?s)SELECT.*FROM messages\s+WHERE\s+id = ANY\(\$1::uuid\[\]\)`).
+		WithArgs(allIDs).
+		WillReturnRows(rows)
+
+	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*WHERE\s+last_message_id = ANY\(\$2::uuid\[\]\)`).
+		WithArgs(callerID.UuidUserId, allIDs).
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{msgSenderFlip}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msgSenderFlip, chatID, callerID.UuidUserId, otherUser, nil, true, true, false, false))
+
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{msgRecipFlip}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msgRecipFlip, chatID, otherUser, callerID.UuidUserId, nil, true, true, false, false))
+
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), msgSenderFlip.String(), msgRecipFlip.String())}).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+
+	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, false)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+
+	expectedSenderLog := fmt.Sprintf("[Relay-Cleanup] Message %s fully delivered and synced", msgSenderFlip)
+	expectedRecipLog := fmt.Sprintf("[Relay-Cleanup] Message %s fully delivered and synced", msgRecipFlip)
+	require.Eventually(t, func() bool {
+		out := safeBuf.String()
+		return strings.Contains(out, expectedSenderLog) && strings.Contains(out, expectedRecipLog)
+	}, 2*time.Second, 10*time.Millisecond, "deleteMessageFromRelay must see both primary flags true after batch update")
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func mustSyncPayload(t *testing.T, chatID string, ids ...string) string {
+	t.Helper()
+	b, err := json.Marshal(SyncActionPayload{
+		MessageIDs: ids,
+		ChatID:     chatID,
+	})
+	require.NoError(t, err)
+	return string(b)
+}
+
+func TestDeleteMessageForMe_MultiChatAndPurged_GroupsSyncActionsByChat(t *testing.T) {
+	mock, svc := newChatMockSvc(t, true)
+
+	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	other1 := uuid.New()
+	other2 := uuid.New()
+	chat1 := uuid.New()
+	chat2 := uuid.New()
+	chatForeign := uuid.New()
+
+	c1SenderEligible := uuid.New()
+	purged1 := uuid.New()
+	c2RecipEligible := uuid.New()
+	c1AlreadyDeleted := uuid.New()
+	foreignMsg := uuid.New()
+	c1Expired := uuid.New()
+	purged2 := uuid.New()
+	pastExpiry := time.Now().UTC().Add(-2 * time.Hour)
+
+	allIDs := []uuid.UUID{
+		c1SenderEligible,
+		purged1,
+		c2RecipEligible,
+		c1AlreadyDeleted,
+		foreignMsg,
+		c1Expired,
+		purged2,
+	}
+
+	rows := pgxmock.NewRows(deleteForMeBatchColumns()).
+		AddRow(c1SenderEligible, chat1, callerID.UuidUserId, other1, nil, true, false, false, false, false, false, futureExpiry).
+		AddRow(c2RecipEligible, chat2, other2, callerID.UuidUserId, nil, false, true, false, false, false, false, futureExpiry).
+		AddRow(c1AlreadyDeleted, chat1, callerID.UuidUserId, other1, nil, false, false, false, false, true, false, futureExpiry).
+		AddRow(foreignMsg, chatForeign, uuid.New(), uuid.New(), nil, true, true, false, false, false, false, futureExpiry).
+		AddRow(c1Expired, chat1, other1, callerID.UuidUserId, nil, true, true, false, false, false, false, pastExpiry)
+
+	mock.ExpectQuery(`(?s)SELECT.*FROM messages\s+WHERE\s+id = ANY\(\$1::uuid\[\]\)`).
+		WithArgs(allIDs).
+		WillReturnRows(rows)
+
+	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*WHERE\s+last_message_id = ANY\(\$2::uuid\[\]\)`).
+		WithArgs(callerID.UuidUserId, []uuid.UUID{c1SenderEligible, c2RecipEligible}).
+		WillReturnResult(pgxmock.NewResult("UPDATE", 2))
+
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{c1SenderEligible}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(c1SenderEligible, chat1, callerID.UuidUserId, other1, nil, true, true, false, false))
+
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{c2RecipEligible}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(c2RecipEligible, chat2, other2, callerID.UuidUserId, nil, true, true, false, false))
+
+	expectedPayloads := []string{
+		mustSyncPayload(t, chat1.String(), c1SenderEligible.String(), c1Expired.String()),
+		mustSyncPayload(t, chat2.String(), c2RecipEligible.String()),
+		mustSyncPayload(t, "", purged1.String(), purged2.String()),
+	}
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, expectedPayloads).
+		WillReturnResult(pgxmock.NewResult("INSERT", 3))
+
+	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, false)
+	require.NoError(t, err)
+	require.Len(t, groups, 3)
+
+	require.Equal(t, chat1, groups[0].ChatID)
+	require.Equal(t, []string{c1SenderEligible.String(), c1Expired.String()}, groups[0].MessageIDs)
+
+	require.Equal(t, chat2, groups[1].ChatID)
+	require.Equal(t, []string{c2RecipEligible.String()}, groups[1].MessageIDs)
+
+	require.Equal(t, uuid.Nil, groups[2].ChatID)
+	require.Equal(t, []string{purged1.String(), purged2.String()}, groups[2].MessageIDs)
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetSyncActionsHandler_SkipsMalformedPayloadWithoutFailingBatch(t *testing.T) {
+	mock, svc := newChatMockSvc(t, true)
+
+	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	unsendID := uuid.New()
+	corruptID := uuid.New()
+	deleteID := uuid.New()
+	chatID := uuid.New()
+	msg1 := uuid.New().String()
+	msg2 := uuid.New().String()
+	now := time.Now().UTC()
+
+	validUnsendPayload := []byte(mustSyncPayload(t, chatID.String(), msg1))
+	corruptPayload := []byte(`{"messageIds":"not-an-array","chatId":123}`)
+	validDeletePayload := []byte(mustSyncPayload(t, chatID.String(), msg2))
+
+	rows := pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
+		AddRow(unsendID, callerID.UuidUserId, "unsend", validUnsendPayload, false, now, now).
+		AddRow(corruptID, callerID.UuidUserId, "delete_for_me", corruptPayload, false, now, now).
+		AddRow(deleteID, callerID.UuidUserId, "delete_for_me", validDeletePayload, false, now, now)
+
+	mock.ExpectQuery(`(?s)SELECT.*FROM message_sync_actions`).
+		WithArgs(callerID.UuidUserId, int32(50)).
+		WillReturnRows(rows)
+
+	res, err := svc.GetSyncActionsHandler(context.Background(), &GetSyncActionsPayload{Limit: 50}, callerID)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), res.Count)
+	require.Len(t, res.Actions, 2)
+	require.Equal(t, unsendID.String(), res.Actions[0].Id)
+	require.Equal(t, []string{msg1}, res.Actions[0].Payload.MessageIds)
+	require.Equal(t, deleteID.String(), res.Actions[1].Id)
+	require.Equal(t, []string{msg2}, res.Actions[1].Payload.MessageIds)
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestDeleteMessageForMe_ReturningSeesPeerFlagFlipBetweenReadAndUpdate verifies
+// that relay cleanup is triggered using the post-UPDATE RETURNING state even when
+// upfront GetMessagesForDeleteForMeBatch read the peer primary flag as false.
+func TestDeleteMessageForMe_ReturningSeesPeerFlagFlipBetweenReadAndUpdate(t *testing.T) {
+	mock, svc := newChatMockSvc(t, true)
+
+	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	otherUser := uuid.New()
+	chatID := uuid.New()
+	msgSenderConcurrent := uuid.New()
+	msgRecipConcurrent := uuid.New()
+	allIDs := []uuid.UUID{msgSenderConcurrent, msgRecipConcurrent}
+
+	safeBuf := &safeLogBuffer{}
+	origOutput := log.Writer()
+	log.SetOutput(safeBuf)
+	defer log.SetOutput(origOutput)
+
+	// Upfront SELECT saw both primary flags FALSE for both messages.
+	rows := pgxmock.NewRows(deleteForMeBatchColumns()).
+		AddRow(msgSenderConcurrent, chatID, callerID.UuidUserId, otherUser, nil, false, false, false, false, false, false, futureExpiry).
+		AddRow(msgRecipConcurrent, chatID, otherUser, callerID.UuidUserId, nil, false, false, false, false, false, false, futureExpiry)
+	mock.ExpectQuery(`(?s)SELECT.*FROM messages\s+WHERE\s+id = ANY\(\$1::uuid\[\]\)`).
+		WithArgs(allIDs).
+		WillReturnRows(rows)
+
+	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*WHERE\s+last_message_id = ANY\(\$2::uuid\[\]\)`).
+		WithArgs(callerID.UuidUserId, allIDs).
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+
+	// RETURNING sees peer primary ACK committed in between -> both primary flags TRUE.
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{msgSenderConcurrent}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msgSenderConcurrent, chatID, callerID.UuidUserId, otherUser, nil, true, true, false, false))
+
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_recipient = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+recipient_id = \$2\s+AND\s+deleted_by_recipient = FALSE\s+RETURNING`).
+		WithArgs([]uuid.UUID{msgRecipConcurrent}, callerID.UuidUserId).
+		WillReturnRows(pgxmock.NewRows(deleteForMeReturningColumns()).
+			AddRow(msgRecipConcurrent, chatID, otherUser, callerID.UuidUserId, nil, true, true, false, false))
+
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM unnest\(\$2::text\[\]\)`).
+		WithArgs(callerID.UuidUserId, []string{mustSyncPayload(t, chatID.String(), msgSenderConcurrent.String(), msgRecipConcurrent.String())}).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+
+	groups, err := svc.DeleteMessageForMe(context.Background(), allIDs, callerID, false)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+
+	expectedSenderLog := fmt.Sprintf("[Relay-Cleanup] Message %s fully delivered and synced", msgSenderConcurrent)
+	expectedRecipLog := fmt.Sprintf("[Relay-Cleanup] Message %s fully delivered and synced", msgRecipConcurrent)
+	require.Eventually(t, func() bool {
+		out := safeBuf.String()
+		return strings.Contains(out, expectedSenderLog) && strings.Contains(out, expectedRecipLog)
+	}, 2*time.Second, 10*time.Millisecond, "RETURNING state must trigger relay cleanup even when upfront SELECT saw false")
+
+	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -35,7 +35,7 @@ func TestSendMessage_Idempotency_MessageAlreadyExists(t *testing.T) {
 	)
 
 	// 2. Mock GetMessageByID query returning the existing message
-	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id",
+	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -44,12 +44,11 @@ func TestSendMessage_Idempotency_MessageAlreadyExists(t *testing.T) {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 
 	mockPool.ExpectQuery(`SELECT (.+) FROM messages WHERE id =`).WithArgs(messageID).WillReturnRows(
 		pgxmock.NewRows(msgCols).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"test-content", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -58,7 +57,6 @@ func TestSendMessage_Idempotency_MessageAlreadyExists(t *testing.T) {
 			true,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 
@@ -144,7 +142,7 @@ func TestSendMessage_Idempotency_MessageDoesNotExist(t *testing.T) {
 	)
 
 	// 3. Mock CreateMessage query
-	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id",
+	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -153,11 +151,10 @@ func TestSendMessage_Idempotency_MessageDoesNotExist(t *testing.T) {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 	mockPool.ExpectQuery(`INSERT INTO.*messages`).WithArgs(messageID, chatID, senderID.UuidUserId, recipientID, "test-content", "text", pgxmock.AnyArg(), true, pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(
 		pgxmock.NewRows(msgCols).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"test-content", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -166,7 +163,6 @@ func TestSendMessage_Idempotency_MessageDoesNotExist(t *testing.T) {
 			true,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 
@@ -262,7 +258,7 @@ func TestSendMessage_Idempotency_TOCTOURaceConflict(t *testing.T) {
 	)
 
 	// 4. Mock GetMessageByID queries returning the existing message
-	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id",
+	msgCols := []string{"id", "chat_id", "sender_id", "recipient_id", "sender_session_id",
 		"content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type",
 		"file_token_id", "file_token_secret", "file_token_expiry",
@@ -271,12 +267,11 @@ func TestSendMessage_Idempotency_TOCTOURaceConflict(t *testing.T) {
 		"synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient",
 		"delivery_attempts", "expires_at", "created_at", "updated_at",
-		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id"}
+		"read_by_recipient", "read_acked_by_sender", "read_at"}
 
 	mockPool.ExpectQuery(`SELECT (.+) FROM messages WHERE id =`).WithArgs(messageID).WillReturnRows(
 		pgxmock.NewRows(msgCols).AddRow(
-			messageID, chatID, senderID.UuidUserId, recipientID,
+			messageID, chatID, senderID.UuidUserId, recipientID, uuid.New(),
 			"test-content", "text", nil,
 			nil, nil, nil, nil,
 			nil, nil, nil,
@@ -285,7 +280,6 @@ func TestSendMessage_Idempotency_TOCTOURaceConflict(t *testing.T) {
 			true,
 			false, false,
 			int32(0), now.Add(DefaultMessageTTL), now, now, false, false, nil,
-			uuid.New(),
 		),
 	)
 

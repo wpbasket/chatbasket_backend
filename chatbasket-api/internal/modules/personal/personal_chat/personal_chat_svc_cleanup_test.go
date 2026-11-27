@@ -92,15 +92,14 @@ func TestCleanupExpiredMessages_Mock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
 	defer cancel()
 
-	// Define standard 29 columns returned by GetExpiredMessagesWithFiles & GetMessagesWithFilesForBlockedUsers
+	// Define standard 30 columns returned by GetExpiredMessagesWithFiles & GetMessagesWithFilesForBlockedUsers
 	columns := []string{
-		"id", "chat_id", "sender_id", "recipient_id", "content", "message_type", "reply_to_message_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id", "content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type", "file_token_id", "file_token_secret", "file_token_expiry",
 		"thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
 		"delivered_to_recipient", "delivered_to_recipient_primary", "synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts", "expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 
 	msg1ID := uuid.New()
@@ -156,7 +155,7 @@ func TestCleanupExpiredMessages_Mock(t *testing.T) {
 	mock.ExpectQuery(`(?s)SELECT .* FROM messages m INNER JOIN chats c ON m.chat_id = c.id INNER JOIN user_blocks ub .* WHERE m.file_id IS NOT NULL`).
 		WithArgs(uuid.Nil, int32(100)).
 		WillReturnRows(pgxmock.NewRows(columns).
-			AddRow(msgBlocked.ID, uuid.New(), uuid.New(), uuid.New(), "content", msgBlocked.MessageType, nil, msgBlocked.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil, uuid.New()))
+			AddRow(msgBlocked.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msgBlocked.MessageType, nil, msgBlocked.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil))
 
 	// Mock DB expectation for blocked message -> calls DeleteMessage
 	mock.ExpectExec(`DELETE FROM messages WHERE id = \$1`).
@@ -167,11 +166,11 @@ func TestCleanupExpiredMessages_Mock(t *testing.T) {
 	mock.ExpectQuery(`(?s)SELECT .* FROM messages WHERE .* expires_at < now\(\) .* file_id IS NOT NULL`).
 		WithArgs(int32(100), uuid.Nil).
 		WillReturnRows(pgxmock.NewRows(columns).
-			AddRow(msg1.ID, uuid.New(), uuid.New(), uuid.New(), "content", msg1.MessageType, nil, msg1.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil, uuid.New()).
-			AddRow(msg2.ID, uuid.New(), uuid.New(), uuid.New(), "content", msg2.MessageType, nil, msg2.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil, uuid.New()).
-			AddRow(msg3.ID, uuid.New(), uuid.New(), uuid.New(), "content", msg3.MessageType, nil, msg3.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil, uuid.New()).
-			AddRow(msg4.ID, uuid.New(), uuid.New(), uuid.New(), "content", msg4.MessageType, nil, msg4.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil, uuid.New()).
-			AddRow(msg5.ID, uuid.New(), uuid.New(), uuid.New(), "content", msg5.MessageType, nil, msg5.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), futureTime, time.Now(), time.Now(), false, false, nil, uuid.New()))
+			AddRow(msg1.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msg1.MessageType, nil, msg1.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil).
+			AddRow(msg2.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msg2.MessageType, nil, msg2.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil).
+			AddRow(msg3.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msg3.MessageType, nil, msg3.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil).
+			AddRow(msg4.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msg4.MessageType, nil, msg4.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), time.Now(), time.Now(), time.Now(), false, false, nil).
+			AddRow(msg5.ID, uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", msg5.MessageType, nil, msg5.FileID, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, trueVal, true, false, false, int32(0), futureTime, time.Now(), time.Now(), false, false, nil))
 
 	// Mock cleanup database expectations for GetExpiredMessagesWithFiles.
 	// TTL-expired file rows are deleted wholesale after R2 acceptance; unexpired
@@ -200,13 +199,12 @@ func TestCleanupExpiredMessages_Job1InFlightBatchPreserved(t *testing.T) {
 	defer mock.Close()
 
 	columns := []string{
-		"id", "chat_id", "sender_id", "recipient_id", "content", "message_type", "reply_to_message_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id", "content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type", "file_token_id", "file_token_secret", "file_token_expiry",
 		"thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
 		"delivered_to_recipient", "delivered_to_recipient_primary", "synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts", "expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 
 	// Job 1 (Blocked Users): Return 100 blocked messages in batch 1
@@ -217,13 +215,12 @@ func TestCleanupExpiredMessages_Job1InFlightBatchPreserved(t *testing.T) {
 		blockedIDs[i] = uuid.New()
 		fID := fmt.Sprintf("retired:file_%03d", i)
 		rowsJob1.AddRow(
-			blockedIDs[i], uuid.New(), uuid.New(), uuid.New(), "content", "file", nil,
+			blockedIDs[i], uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", "file", nil,
 			&fID, nil, nil, nil, nil, nil, nil,
 			nil, nil, nil,
 			true, trueVal, true,
 			false, false, int32(0), time.Now(), time.Now(), time.Now(),
 			false, false, nil,
-			uuid.New(),
 		)
 	}
 
@@ -260,13 +257,12 @@ func TestCleanupExpiredMessages_BudgetTransferAndGap(t *testing.T) {
 	defer mock.Close()
 
 	columns := []string{
-		"id", "chat_id", "sender_id", "recipient_id", "content", "message_type", "reply_to_message_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id", "content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type", "file_token_id", "file_token_secret", "file_token_expiry",
 		"thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
 		"delivered_to_recipient", "delivered_to_recipient_primary", "synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts", "expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 
 	// Job 1 (Blocked Users): Empty (finishes immediately, early)
@@ -305,13 +301,12 @@ func TestCleanupExpiredMessages_Job2InFlightBatchPreserved(t *testing.T) {
 	defer mock.Close()
 
 	columns := []string{
-		"id", "chat_id", "sender_id", "recipient_id", "content", "message_type", "reply_to_message_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id", "content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type", "file_token_id", "file_token_secret", "file_token_expiry",
 		"thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
 		"delivered_to_recipient", "delivered_to_recipient_primary", "synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts", "expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 
 	// Job 1 (Blocked Users): Empty (finishes immediately, early)
@@ -327,13 +322,12 @@ func TestCleanupExpiredMessages_Job2InFlightBatchPreserved(t *testing.T) {
 		expiredIDs[i] = uuid.New()
 		fID := fmt.Sprintf("retired:file_%03d", i)
 		rowsJob2.AddRow(
-			expiredIDs[i], uuid.New(), uuid.New(), uuid.New(), "content", "file", nil,
+			expiredIDs[i], uuid.New(), uuid.New(), uuid.New(), uuid.New(), "content", "file", nil,
 			&fID, nil, nil, nil, nil, nil, nil,
 			nil, nil, nil,
 			true, trueVal, true,
 			false, false, int32(0), time.Now().Add(-time.Hour), time.Now(), time.Now(),
 			false, false, nil,
-			uuid.New(),
 		)
 	}
 
@@ -521,9 +515,17 @@ func TestDeleteMessageForMe_TriggersAsyncRelayCleanup(t *testing.T) {
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	// 3. MarkMessagesDeletedBySenderBatch
-	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE`).
+	retCols := []string{
+		"id", "chat_id", "sender_id", "recipient_id", "file_id",
+		"delivered_to_recipient_primary", "synced_to_sender_primary",
+		"read_by_recipient", "read_acked_by_sender",
+	}
+	mock.ExpectQuery(`(?s)UPDATE messages\s+SET\s+deleted_by_sender = TRUE.*WHERE\s+id = ANY\(\$1::uuid\[\]\)\s+AND\s+sender_id = \$2\s+AND\s+deleted_by_sender = FALSE\s+RETURNING`).
 		WithArgs([]uuid.UUID{messageID}, userID.UuidUserId).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+		WillReturnRows(pgxmock.NewRows(retCols).AddRow(
+			messageID, chatID, userID.UuidUserId, msg.RecipientID, nil,
+			true, true, false, false,
+		))
 
 	_, err = svc.DeleteMessageForMe(context.Background(), []uuid.UUID{messageID}, userID, true)
 	require.NoError(t, err)
@@ -558,13 +560,12 @@ func TestCleanupJobs_UseMaintenanceQueriesNotMainPool(t *testing.T) {
 
 	// Verify CleanupExpiredMessages routes queries strictly through MaintenanceQueries
 	cols := []string{
-		"id", "chat_id", "sender_id", "recipient_id", "content", "message_type", "reply_to_message_id",
+		"id", "chat_id", "sender_id", "recipient_id", "sender_session_id", "content", "message_type", "reply_to_message_id",
 		"file_id", "file_name", "file_size", "file_mime_type", "file_token_id", "file_token_secret", "file_token_expiry",
 		"thumbnail_file_id", "thumbnail_token_id", "thumbnail_token_secret",
 		"delivered_to_recipient", "delivered_to_recipient_primary", "synced_to_sender_primary",
 		"deleted_by_sender", "deleted_by_recipient", "delivery_attempts", "expires_at", "created_at", "updated_at",
 		"read_by_recipient", "read_acked_by_sender", "read_at",
-		"sender_session_id",
 	}
 	maintMock.ExpectQuery("SELECT .* FROM messages").
 		WithArgs(uuid.Nil, int32(100)).
