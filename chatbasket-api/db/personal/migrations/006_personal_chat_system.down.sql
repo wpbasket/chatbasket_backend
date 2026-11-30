@@ -8,7 +8,7 @@
 DROP TRIGGER IF EXISTS sync_actions_timestamps_trigger ON message_sync_actions;  -- Timestamp trigger
 DROP INDEX IF EXISTS idx_sync_actions_payload_chat_id;
 DROP INDEX IF EXISTS idx_sync_actions_created_at;
-DROP INDEX IF EXISTS idx_sync_actions_user_pending;                              -- Pending actions index
+DROP INDEX IF EXISTS idx_sync_actions_session_pending;                           -- Pending actions index (session-based)
 DROP TABLE IF EXISTS message_sync_actions CASCADE;                               -- Also drops PK, FK constraints
 
 -- Drop messages table

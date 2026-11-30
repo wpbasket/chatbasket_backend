@@ -2390,15 +2390,14 @@ func (x *SyncActionPayload) GetChatId() string {
 }
 
 type SyncAction struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	Id                 string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	UserId             string                 `protobuf:"bytes,2,opt,name=userId,proto3" json:"userId,omitempty"`
-	ActionType         string                 `protobuf:"bytes,3,opt,name=actionType,proto3" json:"actionType,omitempty"`
-	Payload            *SyncActionPayload     `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
-	DeliveredToPrimary bool                   `protobuf:"varint,5,opt,name=deliveredToPrimary,proto3" json:"deliveredToPrimary,omitempty"`
-	CreatedAt          *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=createdAt,proto3" json:"createdAt,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	UserId        string                 `protobuf:"bytes,2,opt,name=userId,proto3" json:"userId,omitempty"`
+	ActionType    string                 `protobuf:"bytes,3,opt,name=actionType,proto3" json:"actionType,omitempty"`
+	Payload       *SyncActionPayload     `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=createdAt,proto3" json:"createdAt,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SyncAction) Reset() {
@@ -2457,13 +2456,6 @@ func (x *SyncAction) GetPayload() *SyncActionPayload {
 		return x.Payload
 	}
 	return nil
-}
-
-func (x *SyncAction) GetDeliveredToPrimary() bool {
-	if x != nil {
-		return x.DeliveredToPrimary
-	}
-	return false
 }
 
 func (x *SyncAction) GetCreatedAt() *timestamppb.Timestamp {
@@ -3737,7 +3729,7 @@ const file_proto_personal_personal_chat_personal_chat_api_proto_rawDesc = "" +
 	"messageIds\x18\x01 \x03(\tR\n" +
 	"messageIds\x12\x1b\n" +
 	"\x06chatId\x18\x02 \x01(\tH\x00R\x06chatId\x88\x01\x01B\t\n" +
-	"\a_chatId\"\x81\x02\n" +
+	"\a_chatId\"\xd1\x01\n" +
 	"\n" +
 	"SyncAction\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
@@ -3745,9 +3737,8 @@ const file_proto_personal_personal_chat_personal_chat_api_proto_rawDesc = "" +
 	"\n" +
 	"actionType\x18\x03 \x01(\tR\n" +
 	"actionType\x12A\n" +
-	"\apayload\x18\x04 \x01(\v2'.rpc_personal_chat.v1.SyncActionPayloadR\apayload\x12.\n" +
-	"\x12deliveredToPrimary\x18\x05 \x01(\bR\x12deliveredToPrimary\x128\n" +
-	"\tcreatedAt\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"-\n" +
+	"\apayload\x18\x04 \x01(\v2'.rpc_personal_chat.v1.SyncActionPayloadR\apayload\x128\n" +
+	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"-\n" +
 	"\x15GetSyncActionsRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\"j\n" +
 	"\x16GetSyncActionsResponse\x12:\n" +

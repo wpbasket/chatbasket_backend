@@ -184,7 +184,7 @@ func (s *Service) CleanupExpiredPendingUploads(ctx context.Context) error {
 		deleteFn := func(ctx context.Context, fileID string) error {
 			for _, p := range expiredUploads {
 				if p.FileID == fileID {
-					return s.deleteR2PendingObject(ctx, p.FileID, p.BucketName, p.R2Key)
+					return s.deleteR2PendingObject(ctx, p.FileID, p.BucketName)
 				}
 			}
 			return nil
@@ -228,7 +228,7 @@ func (s *Service) CleanupExpiredPendingUploads(ctx context.Context) error {
 // deleteR2PendingObject deletes a pending upload's R2 object (idempotent).
 // Returns nil if file was already gone (NoSuchKey) — safe to proceed with DB delete.
 // Mirrors chatService.DeleteChatFile / profileService.deleteAvatarFromR2.
-func (s *Service) deleteR2PendingObject(ctx context.Context, fileID, bucket, key string) error {
+func (s *Service) deleteR2PendingObject(ctx context.Context, fileID, bucket string) error {
 	accountName, objectKey := clients.ParseFilePrefix(fileID)
 	if accountName == "" {
 		// Legacy unprefixed file_id — skip R2 delete (safe — DB delete will follow)

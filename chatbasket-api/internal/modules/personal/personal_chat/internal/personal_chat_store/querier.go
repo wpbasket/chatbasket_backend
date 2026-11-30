@@ -26,11 +26,12 @@ type Querier interface {
 	// Only fires for chats where last_message_id matches any of the deleted messages.
 	ClearLastMessageForParticipantBatch(ctx context.Context, arg ClearLastMessageForParticipantBatchParams) error
 	ClearMessagesFileFieldsBatch(ctx context.Context, messageIds []uuid.UUID) error
-	ConsumeSyncAction(ctx context.Context, id uuid.UUID) error
+	ConsumeSyncAction(ctx context.Context, arg ConsumeSyncActionParams) error
 	// ===========================================
 	// Chat Queries for sqlc
 	// ===========================================
 	CreateChat(ctx context.Context, arg CreateChatParams) (Chat, error)
+	CreateDeleteForMeSyncActions(ctx context.Context, arg CreateDeleteForMeSyncActionsParams) (int64, error)
 	// ===========================================
 	// Message Operations
 	// ===========================================
@@ -42,8 +43,7 @@ type Querier interface {
 	// ===========================================
 	// Sync Action Operations
 	// ===========================================
-	CreateSyncAction(ctx context.Context, arg CreateSyncActionParams) (MessageSyncAction, error)
-	CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) error
+	CreateUnsendSyncActions(ctx context.Context, arg CreateUnsendSyncActionsParams) (int64, error)
 	// Bounded cleanup batch: deletes no-file messages in chats between blocked users.
 	// Controlled from Go with a batch_size parameter and a time budget.
 	DeleteBlockedUserMessagesWithoutFilesBatch(ctx context.Context, batchSize int32) (int64, error)

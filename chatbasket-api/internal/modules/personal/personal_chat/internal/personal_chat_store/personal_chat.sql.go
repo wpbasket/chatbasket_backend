@@ -140,11 +140,21 @@ func (q *Queries) ClearMessagesFileFieldsBatch(ctx context.Context, messageIds [
 }
 
 const consumeSyncAction = `-- name: ConsumeSyncAction :exec
-DELETE FROM message_sync_actions WHERE id = $1
+DELETE FROM message_sync_actions
+WHERE
+    id = $1
+    AND user_id = $2
+    AND target_session_id = $3
 `
 
-func (q *Queries) ConsumeSyncAction(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, consumeSyncAction, id)
+type ConsumeSyncActionParams struct {
+	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
+	TargetSessionID uuid.UUID `json:"target_session_id"`
+}
+
+func (q *Queries) ConsumeSyncAction(ctx context.Context, arg ConsumeSyncActionParams) error {
+	_, err := q.db.Exec(ctx, consumeSyncAction, arg.ID, arg.UserID, arg.TargetSessionID)
 	return err
 }
 
@@ -205,6 +215,46 @@ func (q *Queries) CreateChat(ctx context.Context, arg CreateChatParams) (Chat, e
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const createDeleteForMeSyncActions = `-- name: CreateDeleteForMeSyncActions :execrows
+INSERT INTO message_sync_actions (
+    id,
+    user_id,
+    target_session_id,
+    action_type,
+    payload,
+    created_at,
+    updated_at
+)
+SELECT
+    uuidv7(),
+    s.auth_user_id,
+    s.id,
+    'delete_for_me',
+    raw_payload::jsonb,
+    now(),
+    now()
+FROM sessions s
+CROSS JOIN unnest($1::text[]) AS raw_payload
+WHERE
+    s.auth_user_id = $2
+    AND s.expires_at > now()
+    AND s.id <> $3
+`
+
+type CreateDeleteForMeSyncActionsParams struct {
+	Payloads         []string  `json:"payloads"`
+	UserID           uuid.UUID `json:"user_id"`
+	ExcludeSessionID uuid.UUID `json:"exclude_session_id"`
+}
+
+func (q *Queries) CreateDeleteForMeSyncActions(ctx context.Context, arg CreateDeleteForMeSyncActionsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createDeleteForMeSyncActions, arg.Payloads, arg.UserID, arg.ExcludeSessionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createMessage = `-- name: CreateMessage :one
@@ -435,78 +485,57 @@ func (q *Queries) CreateMessageWithFile(ctx context.Context, arg CreateMessageWi
 	return i, err
 }
 
-const createSyncAction = `-- name: CreateSyncAction :one
+const createUnsendSyncActions = `-- name: CreateUnsendSyncActions :execrows
 
 INSERT INTO
     message_sync_actions (
         id,
         user_id,
+        target_session_id,
         action_type,
         payload,
-        created_at
+        created_at,
+        updated_at
     )
-VALUES ($1, $2, $3, $4, now())
-RETURNING
-    id, user_id, action_type, payload, delivered_to_primary, created_at, updated_at
+SELECT
+    uuidv7(),
+    s.auth_user_id,
+    s.id,
+    $1,
+    $2,
+    now(),
+    now()
+FROM sessions s
+WHERE
+    s.auth_user_id = $3
+    AND s.expires_at > now()
+    AND (
+        $4::uuid IS NULL
+        OR s.id <> $4::uuid
+    )
 `
 
-type CreateSyncActionParams struct {
-	ID         uuid.UUID `json:"id"`
-	UserID     uuid.UUID `json:"user_id"`
-	ActionType string    `json:"action_type"`
-	Payload    []byte    `json:"payload"`
+type CreateUnsendSyncActionsParams struct {
+	ActionType       string     `json:"action_type"`
+	Payload          []byte     `json:"payload"`
+	UserID           uuid.UUID  `json:"user_id"`
+	ExcludeSessionID *uuid.UUID `json:"exclude_session_id"`
 }
 
 // ===========================================
 // Sync Action Operations
 // ===========================================
-func (q *Queries) CreateSyncAction(ctx context.Context, arg CreateSyncActionParams) (MessageSyncAction, error) {
-	row := q.db.QueryRow(ctx, createSyncAction,
-		arg.ID,
-		arg.UserID,
+func (q *Queries) CreateUnsendSyncActions(ctx context.Context, arg CreateUnsendSyncActionsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createUnsendSyncActions,
 		arg.ActionType,
 		arg.Payload,
+		arg.UserID,
+		arg.ExcludeSessionID,
 	)
-	var i MessageSyncAction
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ActionType,
-		&i.Payload,
-		&i.DeliveredToPrimary,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const createSyncActionsBatch = `-- name: CreateSyncActionsBatch :exec
-INSERT INTO message_sync_actions (
-    id,
-    user_id,
-    action_type,
-    payload,
-    created_at,
-    updated_at
-)
-SELECT
-    gen_random_uuid(),
-    $1,
-    'delete_for_me',
-    raw_payload::jsonb,
-    now(),
-    now()
-FROM unnest($2::text[]) AS raw_payload
-`
-
-type CreateSyncActionsBatchParams struct {
-	UserID   uuid.UUID `json:"user_id"`
-	Payloads []string  `json:"payloads"`
-}
-
-func (q *Queries) CreateSyncActionsBatch(ctx context.Context, arg CreateSyncActionsBatchParams) error {
-	_, err := q.db.Exec(ctx, createSyncActionsBatch, arg.UserID, arg.Payloads)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteBlockedUserMessagesWithoutFilesBatch = `-- name: DeleteBlockedUserMessagesWithoutFilesBatch :execrows
@@ -1795,22 +1824,23 @@ func (q *Queries) GetPendingSenderSyncMessages(ctx context.Context, arg GetPendi
 }
 
 const getPendingSyncActions = `-- name: GetPendingSyncActions :many
-SELECT id, user_id, action_type, payload, delivered_to_primary, created_at, updated_at
+SELECT id, user_id, action_type, payload, created_at, updated_at, target_session_id
 FROM message_sync_actions
 WHERE
-    user_id = $1
-    AND delivered_to_primary = FALSE
+    target_session_id = $1
+    AND user_id = $2
 ORDER BY created_at ASC
-LIMIT $2
+LIMIT $3
 `
 
 type GetPendingSyncActionsParams struct {
-	UserID uuid.UUID `json:"user_id"`
-	Limit  int32     `json:"limit"`
+	TargetSessionID uuid.UUID `json:"target_session_id"`
+	UserID          uuid.UUID `json:"user_id"`
+	Limit           int32     `json:"limit"`
 }
 
 func (q *Queries) GetPendingSyncActions(ctx context.Context, arg GetPendingSyncActionsParams) ([]MessageSyncAction, error) {
-	rows, err := q.db.Query(ctx, getPendingSyncActions, arg.UserID, arg.Limit)
+	rows, err := q.db.Query(ctx, getPendingSyncActions, arg.TargetSessionID, arg.UserID, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1823,9 +1853,9 @@ func (q *Queries) GetPendingSyncActions(ctx context.Context, arg GetPendingSyncA
 			&i.UserID,
 			&i.ActionType,
 			&i.Payload,
-			&i.DeliveredToPrimary,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.TargetSessionID,
 		); err != nil {
 			return nil, err
 		}

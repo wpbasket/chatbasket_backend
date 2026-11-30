@@ -447,7 +447,10 @@ func (h *chatHandler) UnsendMessage(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	isPrimary := extractIsPrimary(c)
+	sessionUUID, err := kit.ExtractSessionUUID(c)
+	if err != nil {
+		return err
+	}
 
 	var payload UnsendMessagePayload
 	if err := c.Bind(&payload); err != nil {
@@ -457,7 +460,7 @@ func (h *chatHandler) UnsendMessage(c *echo.Context) error {
 		return ErrTooManyMessageIDs
 	}
 
-	out, svcErr := h.Service.UnsendMessageHandler(c.Request().Context(), &payload, userID, isPrimary)
+	out, svcErr := h.Service.UnsendMessageHandler(c.Request().Context(), &payload, userID, sessionUUID)
 	if svcErr != nil {
 		return svcErr
 	}
@@ -499,7 +502,10 @@ func (h *chatHandler) DeleteMessageForMe(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	isPrimary := extractIsPrimary(c)
+	sessionUUID, err := kit.ExtractSessionUUID(c)
+	if err != nil {
+		return err
+	}
 
 	var payload DeleteMessageForMePayload
 	if err := c.Bind(&payload); err != nil {
@@ -509,7 +515,7 @@ func (h *chatHandler) DeleteMessageForMe(c *echo.Context) error {
 		return ErrTooManyMessageIDs
 	}
 
-	groups, svcErr := h.Service.DeleteMessageForMeHandler(c.Request().Context(), &payload, userID, isPrimary)
+	groups, svcErr := h.Service.DeleteMessageForMeHandler(c.Request().Context(), &payload, userID, sessionUUID)
 	if svcErr != nil {
 		return svcErr
 	}
@@ -548,13 +554,17 @@ func (h *chatHandler) GetSyncActions(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
+	sessionUUID, err := kit.ExtractSessionUUID(c)
+	if err != nil {
+		return err
+	}
 
 	payload := GetSyncActionsPayload{}
 	if err := c.Bind(&payload); err != nil {
 		return kit.NewError(http.StatusBadRequest, "bad_request", "invalid request payload")
 	}
 
-	res, svcErr := h.Service.GetSyncActionsHandler(c.Request().Context(), &payload, userID)
+	res, svcErr := h.Service.GetSyncActionsHandler(c.Request().Context(), &payload, userID, sessionUUID)
 	if svcErr != nil {
 		return svcErr
 	}
@@ -562,14 +572,21 @@ func (h *chatHandler) GetSyncActions(c *echo.Context) error {
 }
 
 func (h *chatHandler) AcknowledgeSyncAction(c *echo.Context) error {
-	isPrimary := extractIsPrimary(c)
+	userID, err := kit.ExtractUserID(c)
+	if err != nil {
+		return err
+	}
+	sessionUUID, err := kit.ExtractSessionUUID(c)
+	if err != nil {
+		return err
+	}
 
 	var payload AcknowledgeSyncActionPayload
 	if err := c.Bind(&payload); err != nil {
 		return kit.NewError(http.StatusBadRequest, "bad_request", "invalid request payload")
 	}
 
-	svcErr := h.Service.AcknowledgeSyncActionHandler(c.Request().Context(), &payload, isPrimary)
+	svcErr := h.Service.AcknowledgeSyncActionHandler(c.Request().Context(), &payload, userID, sessionUUID)
 	if svcErr != nil {
 		return svcErr
 	}

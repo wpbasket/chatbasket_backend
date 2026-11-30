@@ -345,24 +345,25 @@ Temporary message relay storage. Messages are **ephemeral** — payloads and R2 
 ---
 
 #### A.1.3 message_sync_actions
-Relay for cross-device synchronization of unsend and delete-for-me actions. These records are queued for the Primary device to pick up.
+Relay for per-session synchronization of `unsend` and `delete_for_me` actions. Each active session (Primary or Secondary, excluding the caller session for owner-initiated deletes/unsends) receives its own row keyed by `target_session_id` and deletes that row upon acknowledgement.
 
 **Columns:**
-- `id` (UUID, Primary Key) — Sync action identifier
-- `user_id` (UUID, NOT NULL) — The user whose Primary device should receive this action, references users(id)
+- `id` (UUID, Primary Key) — Sync action identifier (PostgreSQL `uuidv7()`)
+- `user_id` (UUID, NOT NULL) — Owner of the target session, references users(id)
+- `target_session_id` (UUID, NOT NULL) — Target device session that must consume this action, references sessions(id) with `ON DELETE CASCADE`
 - `action_type` (TEXT, NOT NULL) — One of: `unsend`, `delete_for_me`
 - `payload` (JSONB, NOT NULL) — Action-specific data (`messageIds`, plus `chatId` for `unsend` and for existing/expired `delete_for_me` rows; `chatId` is omitted only for already-purged `delete_for_me` IDs)
-- `delivered_to_primary` (BOOLEAN, NOT NULL, DEFAULT FALSE) — Whether the Primary device has acknowledged this action
 - `created_at` (TIMESTAMPTZ, NOT NULL) — Record creation timestamp
 - `updated_at` (TIMESTAMPTZ, NOT NULL) — Record last update timestamp
 
 **Constraints:**
 - `action_type` must be one of: `unsend`, `delete_for_me`
 - Foreign key to `users(id)` with `ON DELETE CASCADE`
+- Foreign key `fk_sync_actions_target_session` to `sessions(id)` with `ON DELETE CASCADE`
 
 **Indexes:**
 - Primary key on `id`
-- `idx_sync_actions_user_pending` (`user_id, delivered_to_primary, created_at`) — Fetching pending actions for a user
+- `idx_sync_actions_session_pending` (`target_session_id, created_at`) — Fetching pending actions for a session
 - `idx_sync_actions_created_at` (`created_at`) — 30-day retention cleanup
 - `idx_sync_actions_payload_chat_id` (`((payload->>'chatId')::uuid)`) — Expression index for blocked-user cleanup
 

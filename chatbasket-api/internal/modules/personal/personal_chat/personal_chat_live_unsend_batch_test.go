@@ -13,15 +13,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUnsendMessage_LiveNeonBatchSinglePass exercises the multi-message unsend
+// TestUnsendMessage_LiveDBBatchSinglePass exercises the multi-message unsend
 // against a real PostgreSQL database: both rows must be tombstoned, the chat
 // preview and unread counter must be updated once, and the recipient must get
 // exactly one sync action carrying both message IDs.
-func TestUnsendMessage_LiveNeonBatchSinglePass(t *testing.T) {
+func TestUnsendMessage_LiveDBBatchSinglePass(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	chatID := uuid.New()
 	u1, u2 := insertLiveUsers(t, ctx, pool, "UnsendLive", "unsendlive-")
+	u1CallerSess := insertLiveSession(t, ctx, pool, u1, true)
+	u1SecondarySess := insertLiveSession(t, ctx, pool, u1, false)
+	u2PrimarySess := insertLiveSession(t, ctx, pool, u2, true)
 
 	m1, m2 := uuid.New(), uuid.New()
 
@@ -61,6 +64,7 @@ func TestUnsendMessage_LiveNeonBatchSinglePass(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM messages WHERE chat_id = $1`, chatID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
 	}()
@@ -75,7 +79,7 @@ func TestUnsendMessage_LiveNeonBatchSinglePass(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(ctx, &UnsendMessagePayload{
 		MessageIDs: []string{m1.String(), m2.String()},
-	}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, true)
+	}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, u1CallerSess)
 	require.NoError(t, err)
 	assert.Equal(t, chatID, out.ChatID)
 	assert.Equal(t, u2, out.RecipientID)
@@ -105,17 +109,31 @@ func TestUnsendMessage_LiveNeonBatchSinglePass(t *testing.T) {
 	assert.Equal(t, "unsent", p1Type)
 	assert.Equal(t, "unsent", p2Type)
 
-	// Exactly one recipient sync action carrying both IDs.
+	// Exactly one recipient sync action for u2's session and one sender sync action for u1's other session.
+	var senderCallerCount int
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT count(*) FROM message_sync_actions
+		WHERE target_session_id = $1 AND action_type = 'unsend'`, u1CallerSess).Scan(&senderCallerCount))
+	assert.Equal(t, 0, senderCallerCount, "caller session must not receive a sync action")
+
+	var senderOtherSession uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT target_session_id FROM message_sync_actions
+		WHERE user_id = $1 AND action_type = 'unsend'`, u1).Scan(&senderOtherSession))
+	assert.Equal(t, u1SecondarySess, senderOtherSession)
+
 	rows, err := pool.Query(ctx, `
-		SELECT payload FROM message_sync_actions
+		SELECT target_session_id, payload FROM message_sync_actions
 		WHERE user_id = $1 AND action_type = 'unsend'`, u2)
 	require.NoError(t, err)
 	defer rows.Close()
 
 	var payloads []SyncActionPayload
 	for rows.Next() {
+		var targetSess uuid.UUID
 		var raw []byte
-		require.NoError(t, rows.Scan(&raw))
+		require.NoError(t, rows.Scan(&targetSess, &raw))
+		assert.Equal(t, u2PrimarySess, targetSess)
 		var payload SyncActionPayload
 		require.NoError(t, json.Unmarshal(raw, &payload))
 		payloads = append(payloads, payload)

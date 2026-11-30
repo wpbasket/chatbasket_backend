@@ -186,12 +186,11 @@ type ConfirmChatUploadResponse struct {
 }
 
 type SyncActionResponse struct {
-	ID                 string            `json:"id"`
-	UserID             string            `json:"userId"`
-	ActionType         string            `json:"actionType"`
-	Payload            SyncActionPayload `json:"payload"`
-	DeliveredToPrimary bool              `json:"deliveredToPrimary"`
-	CreatedAt          time.Time         `json:"createdAt"`
+	ID         string            `json:"id"`
+	UserID     string            `json:"userId"`
+	ActionType string            `json:"actionType"`
+	Payload    SyncActionPayload `json:"payload"`
+	CreatedAt  time.Time         `json:"createdAt"`
 }
 
 type GetSyncActionsResponse struct {

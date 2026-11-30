@@ -82,6 +82,7 @@ func TestUnsendMessage_ConnectHandlerIntegration(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 	eligibleMsgID := uuid.New()
@@ -105,10 +106,12 @@ func TestUnsendMessage_ConnectHandlerIntegration(t *testing.T) {
 	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+content = 'Message unsent'`).
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'`).
 		WithArgs(targetChatID, &eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
@@ -121,9 +124,11 @@ func TestUnsendMessage_ConnectHandlerIntegration(t *testing.T) {
 	}
 
 	ctx := context.WithValue(context.Background(), kit.CtxSessionData, kit.SessionData{
-		UserID:     callerID.StringUserId,
-		UUIDUserID: callerID.UuidUserId,
-		IsPrimary:  true,
+		UserID:      callerID.StringUserId,
+		UUIDUserID:  callerID.UuidUserId,
+		SessionID:   "session-token",
+		SessionUUID: callerSessionID,
+		IsPrimary:   true,
 	})
 	req := connect.NewRequest(&rpc_personal_chatv1.UnsendMessageRequest{
 		MessageIds: []string{eligibleMsgID.String()},
@@ -147,6 +152,7 @@ func TestUnsendMessage_HttpHandlerIntegration(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 	eligibleMsgID := uuid.New()
@@ -170,10 +176,12 @@ func TestUnsendMessage_HttpHandlerIntegration(t *testing.T) {
 	mock.ExpectExec(`(?s)UPDATE messages\s+SET\s+content = 'Message unsent'`).
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'`).
 		WithArgs(targetChatID, &eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
@@ -193,6 +201,7 @@ func TestUnsendMessage_HttpHandlerIntegration(t *testing.T) {
 	c := e.NewContext(req, rec)
 	c.Set("userId", callerID.StringUserId)
 	c.Set("uuidUserId", callerID.UuidUserId)
+	c.Set("sessionUUID", callerSessionID)
 	c.Set("isPrimary", true)
 
 	err := handler.UnsendMessage(c)

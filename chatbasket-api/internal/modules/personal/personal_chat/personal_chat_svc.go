@@ -1979,7 +1979,7 @@ func (s *chatService) AcknowledgeReadReceiptBatch(ctx context.Context, payload *
 // Unsend (DB transaction first; attached files are deleted from R2 after commit)
 // ──────────────────────────────────────────────────────────────────────────────
 
-func (s *chatService) UnsendMessageHandler(ctx context.Context, payload *UnsendMessagePayload, userID kit.UserId, isPrimary bool) (unsendOutcome, error) {
+func (s *chatService) UnsendMessageHandler(ctx context.Context, payload *UnsendMessagePayload, userID kit.UserId, sessionID uuid.UUID) (unsendOutcome, error) {
 	if payload == nil || len(payload.MessageIDs) == 0 {
 		return unsendOutcome{AcknowledgedIDs: []string{}, PermanentlyRejectedIDs: []string{}}, nil
 	}
@@ -2258,29 +2258,33 @@ func (s *chatService) UnsendMessageHandler(ctx context.Context, payload *UnsendM
 
 	newlyUnsentIDs, confirmedIDs := orderConfirmedIDs(newlyUnsentIDs, alreadyUnsentIDs)
 
+	var senderSyncRows, recipientSyncRows int64
 	if len(newlyUnsentIDs) > 0 {
-		if !isPrimary {
-			senderPayload, _ := json.Marshal(SyncActionPayload{MessageIDs: newlyUnsentIDs, ChatID: targetChatID.String()})
-			_, err := qtx.CreateSyncAction(ctx, personal_chat_store.CreateSyncActionParams{
-				ID:         uuid.New(),
-				UserID:     userID.UuidUserId,
-				ActionType: "unsend",
-				Payload:    senderPayload,
-			})
-			if err != nil {
-				log.Printf("[UnsendMessage] CreateSyncAction (sender) error: %v", err)
-				return unsendOutcome{}, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action for sender")
-			}
+		var excludeSenderSessionID *uuid.UUID
+		if sessionID != uuid.Nil {
+			excludeSenderSessionID = &sessionID
 		}
-		recipientPayload, _ := json.Marshal(SyncActionPayload{MessageIDs: newlyUnsentIDs, ChatID: targetChatID.String()})
-		_, err := qtx.CreateSyncAction(ctx, personal_chat_store.CreateSyncActionParams{
-			ID:         uuid.New(),
-			UserID:     recipientID,
-			ActionType: "unsend",
-			Payload:    recipientPayload,
+		senderPayload, _ := json.Marshal(SyncActionPayload{MessageIDs: newlyUnsentIDs, ChatID: targetChatID.String()})
+		var err error
+		senderSyncRows, err = qtx.CreateUnsendSyncActions(ctx, personal_chat_store.CreateUnsendSyncActionsParams{
+			UserID:           userID.UuidUserId,
+			ActionType:       "unsend",
+			Payload:          senderPayload,
+			ExcludeSessionID: excludeSenderSessionID,
 		})
 		if err != nil {
-			log.Printf("[UnsendMessage] CreateSyncAction (recipient) error: %v", err)
+			log.Printf("[UnsendMessage] CreateUnsendSyncActions (sender) error: %v", err)
+			return unsendOutcome{}, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action for sender")
+		}
+		recipientPayload, _ := json.Marshal(SyncActionPayload{MessageIDs: newlyUnsentIDs, ChatID: targetChatID.String()})
+		recipientSyncRows, err = qtx.CreateUnsendSyncActions(ctx, personal_chat_store.CreateUnsendSyncActionsParams{
+			UserID:           recipientID,
+			ActionType:       "unsend",
+			Payload:          recipientPayload,
+			ExcludeSessionID: nil,
+		})
+		if err != nil {
+			log.Printf("[UnsendMessage] CreateUnsendSyncActions (recipient) error: %v", err)
 			return unsendOutcome{}, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action for recipient")
 		}
 		if len(newlyUnsentUUIDs) == 1 {
@@ -2329,6 +2333,9 @@ func (s *chatService) UnsendMessageHandler(ctx context.Context, payload *UnsendM
 			return unsendOutcome{}, kit.NewError(http.StatusInternalServerError, "internal_server_error", "failed to commit unsend")
 		}
 	}
+	if len(newlyUnsentIDs) > 0 {
+		log.Printf("[UnsendMessage] Queued sync actions: chat=%s sender=%d recipient=%d", targetChatID, senderSyncRows, recipientSyncRows)
+	}
 
 	// Post-commit: Asynchronously delete files from Cloudflare R2 and remove from pending_uploads
 	if len(filesToCleanup) > 0 {
@@ -2365,7 +2372,7 @@ func (s *chatService) UnsendMessageHandler(ctx context.Context, payload *UnsendM
 // Delete For Me
 // ──────────────────────────────────────────────────────────────────────────────
 
-func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.UUID, userID kit.UserId, isPrimary bool) ([]DeleteForMeGroup, error) {
+func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.UUID, userID kit.UserId, sessionID uuid.UUID) ([]DeleteForMeGroup, error) {
 	if len(messageIDs) == 0 {
 		return nil, nil
 	}
@@ -2394,11 +2401,11 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	now := time.Now().UTC()
 
 	// 2. Classify messages into categories:
-	// - Category 1 (Newly Eligible): in DB, caller is participant, not expired, deleted_by_* == false -> DB updates + sync action (secondary) + SSE
+	// - Category 1 (Newly Eligible): in DB, caller is participant, not expired, deleted_by_* == false -> DB updates + sync actions (other active sessions) + SSE
 	// - Category 2 (Already True): in DB, caller is participant, deleted_by_* == true -> strictly rejected
 	// - Category 3 (Ineligible / Foreign): in DB, caller is NOT a participant -> strictly rejected
-	// - Category 4 (Non-Existent / Purged): not in DB -> sync action (secondary only) + SSE (both primary & secondary)
-	// - Category 5 (Expired in DB): in DB, caller is participant, expired -> 0 DB message writes, sync action (secondary only) + SSE
+	// - Category 4 (Non-Existent / Purged): not in DB -> sync actions (other active sessions) + SSE
+	// - Category 5 (Expired in DB): in DB, caller is participant, expired -> 0 DB message writes, sync actions (other active sessions) + SSE
 	var eligibleMsgIDs []uuid.UUID
 	var senderMsgIDs []uuid.UUID
 	var recipientMsgIDs []uuid.UUID
@@ -2457,7 +2464,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 		}
 
 		// Check expiry: for expired messages, do NOT perform DB write for delete-for-me (no deleted_by_*, no chat preview clear),
-		// but STILL create a sync action if caller is secondary (!isPrimary), and emit SSE.
+		// but STILL fan out sync actions to other active sessions, and emit SSE.
 		isExpired := !row.ExpiresAt.IsZero() && now.After(row.ExpiresAt)
 		if isExpired {
 			appendChatMsg(row.ChatID, row.ID.String())
@@ -2481,7 +2488,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	// before opening a DB transaction so we hold no tx during JSON marshaling and avoid
 	// redundant per-message rows or SQL re-joins against messages.
 	var syncPayloads []string
-	if !isPrimary && (len(chatOrder) > 0 || len(nonExistentIDs) > 0) {
+	if len(chatOrder) > 0 || len(nonExistentIDs) > 0 {
 		entries := make([]SyncActionPayload, 0, len(chatOrder)+1)
 		for _, cID := range chatOrder {
 			entries = append(entries, SyncActionPayload{
@@ -2506,7 +2513,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	}
 
 	// 3. DB Transaction Phase:
-	// Clear chat preview, mark soft deleted, and insert secondary sync actions atomically in one transaction.
+	// Clear chat preview, mark soft deleted, and insert per-session sync actions atomically in one transaction.
 	// If any step fails, the entire transaction rolls back, preserving database and sync consistency on retry.
 	needsTx := len(eligibleMsgIDs) > 0 || len(syncPayloads) > 0
 	qtx := s.PostgresQueries
@@ -2561,17 +2568,19 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 		}
 	}
 
-	// 4. If secondary session, insert grouped sync actions atomically within the same transaction:
+	// 4. Fan out grouped sync actions to all OTHER active sessions of this user within the same transaction:
 	// - 1 action per chat carrying messageIds + chatId (Category 1 + Category 5 expired)
 	// - at most 1 action carrying messageIds without chatId (Category 4 purged)
 	// (Category 2 already-true and Category 3 ineligible messages are strictly omitted)
+	var syncActionRows int64
 	if len(syncPayloads) > 0 {
-		err = qtx.CreateSyncActionsBatch(ctx, personal_chat_store.CreateSyncActionsBatchParams{
-			UserID:   userID.UuidUserId,
-			Payloads: syncPayloads,
+		syncActionRows, err = qtx.CreateDeleteForMeSyncActions(ctx, personal_chat_store.CreateDeleteForMeSyncActionsParams{
+			Payloads:         syncPayloads,
+			UserID:           userID.UuidUserId,
+			ExcludeSessionID: sessionID,
 		})
 		if err != nil {
-			log.Printf("[DeleteMessageForMe] CreateSyncActionsBatch error: %v", err)
+			log.Printf("[DeleteMessageForMe] CreateDeleteForMeSyncActions error: %v", err)
 			return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to create sync action")
 		}
 	}
@@ -2582,6 +2591,9 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 			log.Printf("[DeleteMessageForMe] Commit tx error: %v", commitErr)
 			return nil, kit.NewError(http.StatusInternalServerError, "server_error", "failed to commit transaction")
 		}
+	}
+	if len(syncPayloads) > 0 {
+		log.Printf("[DeleteMessageForMe] Queued sync actions: payloads=%d rows=%d", len(syncPayloads), syncActionRows)
 	}
 
 	// 5. Asynchronously clean up relay ONLY AFTER transaction committed successfully
@@ -2618,7 +2630,7 @@ func (s *chatService) DeleteMessageForMe(ctx context.Context, messageIDs []uuid.
 	return groups, nil
 }
 
-func (s *chatService) DeleteMessageForMeHandler(ctx context.Context, payload *DeleteMessageForMePayload, userID kit.UserId, isPrimary bool) ([]DeleteForMeGroup, error) {
+func (s *chatService) DeleteMessageForMeHandler(ctx context.Context, payload *DeleteMessageForMePayload, userID kit.UserId, sessionID uuid.UUID) ([]DeleteForMeGroup, error) {
 	msgUUIDs := make([]uuid.UUID, 0, len(payload.MessageIDs))
 	for _, idStr := range payload.MessageIDs {
 		id, err := uuid.Parse(idStr)
@@ -2627,26 +2639,27 @@ func (s *chatService) DeleteMessageForMeHandler(ctx context.Context, payload *De
 		}
 		msgUUIDs = append(msgUUIDs, id)
 	}
-	return s.DeleteMessageForMe(ctx, msgUUIDs, userID, isPrimary)
+	return s.DeleteMessageForMe(ctx, msgUUIDs, userID, sessionID)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Sync Actions
 // ──────────────────────────────────────────────────────────────────────────────
 
-func (s *chatService) GetSyncActions(ctx context.Context, userID kit.UserId, limit int32) ([]personal_chat_store.MessageSyncAction, error) {
+func (s *chatService) GetSyncActions(ctx context.Context, userID kit.UserId, sessionID uuid.UUID, limit int32) ([]personal_chat_store.MessageSyncAction, error) {
 	return s.PostgresQueries.GetPendingSyncActions(ctx, personal_chat_store.GetPendingSyncActionsParams{
-		UserID: userID.UuidUserId,
-		Limit:  limit,
+		TargetSessionID: sessionID,
+		UserID:          userID.UuidUserId,
+		Limit:           limit,
 	})
 }
 
-func (s *chatService) GetSyncActionsHandler(ctx context.Context, payload *GetSyncActionsPayload, userID kit.UserId) (*rpc_personal_chatv1.GetSyncActionsResponse, error) {
+func (s *chatService) GetSyncActionsHandler(ctx context.Context, payload *GetSyncActionsPayload, userID kit.UserId, sessionID uuid.UUID) (*rpc_personal_chatv1.GetSyncActionsResponse, error) {
 	limit := payload.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-	actions, err := s.GetSyncActions(ctx, userID, limit)
+	actions, err := s.GetSyncActions(ctx, userID, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -2665,8 +2678,7 @@ func (s *chatService) GetSyncActionsHandler(ctx context.Context, payload *GetSyn
 				MessageIds: payloadObj.MessageIDs,
 				ChatId:     kit.OptionalString(payloadObj.ChatID),
 			},
-			DeliveredToPrimary: a.DeliveredToPrimary,
-			CreatedAt:          timestamppb.New(a.CreatedAt),
+			CreatedAt: timestamppb.New(a.CreatedAt),
 		})
 	}
 	return &rpc_personal_chatv1.GetSyncActionsResponse{
@@ -2675,21 +2687,23 @@ func (s *chatService) GetSyncActionsHandler(ctx context.Context, payload *GetSyn
 	}, nil
 }
 
-func (s *chatService) AcknowledgeSyncAction(ctx context.Context, actionID uuid.UUID, isPrimary bool) error {
-	if isPrimary {
-		if err := s.PostgresQueries.ConsumeSyncAction(ctx, actionID); err != nil {
-			return kit.NewError(http.StatusInternalServerError, "ack_failed", kit.GetPostgresError(err).Message)
-		}
+func (s *chatService) AcknowledgeSyncAction(ctx context.Context, actionID uuid.UUID, userID kit.UserId, sessionID uuid.UUID) error {
+	if err := s.PostgresQueries.ConsumeSyncAction(ctx, personal_chat_store.ConsumeSyncActionParams{
+		ID:              actionID,
+		UserID:          userID.UuidUserId,
+		TargetSessionID: sessionID,
+	}); err != nil {
+		return kit.NewError(http.StatusInternalServerError, "ack_failed", kit.GetPostgresError(err).Message)
 	}
 	return nil
 }
 
-func (s *chatService) AcknowledgeSyncActionHandler(ctx context.Context, payload *AcknowledgeSyncActionPayload, isPrimary bool) error {
+func (s *chatService) AcknowledgeSyncActionHandler(ctx context.Context, payload *AcknowledgeSyncActionPayload, userID kit.UserId, sessionID uuid.UUID) error {
 	actionID, err := uuid.Parse(payload.ActionID)
 	if err != nil {
 		return kit.NewError(http.StatusBadRequest, "invalid_request", "Invalid action ID")
 	}
-	return s.AcknowledgeSyncAction(ctx, actionID, isPrimary)
+	return s.AcknowledgeSyncAction(ctx, actionID, userID, sessionID)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

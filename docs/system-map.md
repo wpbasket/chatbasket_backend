@@ -123,6 +123,7 @@ chatbasket_backend/
 │   ├── app/
 │   │   └── main.go
 │   ├── cmd/
+│   │   ├── dump_schema/
 │   │   └── migrate/
 │   │       └── main.go
 │   ├── db/
@@ -162,7 +163,7 @@ chatbasket_backend/
 │   │   │   │   ├── 012_personal_sse_outbox.down.sql
 │   │   │   │   ├── 012_personal_sse_outbox.up.sql
 │   │   │   │   ├── 013_personal_message_history.down.sql
-│   │   │   │   └── 013_personal_message_history.up.sql
+│   │   │   │   ├── 013_personal_message_history.up.sql
 │   │   │   └── queries/
 │   │   │       ├── pending_uploads.sql
 │   │   │       ├── personal_chat.sql
@@ -584,16 +585,6 @@ chatbasket/
 ├── .github/
 │   └── workflows/
 │       └── deploy-web.yml
-├── .pi/
-│   └── tasks/
-│       ├── 01a1719e-179d-707a-842c-98c90ae00099-65037/
-│       ├── 01a18bb1-68a0-7742-8f9b-cb96aaa74db1-42347/
-│       ├── 01a18bb2-320e-7742-8f9b-cb98ec3d8fa2-42347/
-│       ├── 01a18bb3-0494-7742-8f9b-cb9a6db30213-42347/
-│       └── 01a1da3d-4caf-72c2-a2a6-b0a18fd1ad31-10000/
-├── .thinkrail/
-│   └── context/
-│       └── .gitignore
 ├── .vscode/
 │   ├── extensions.json
 │   └── settings.json
@@ -663,6 +654,7 @@ chatbasket/
 ├── src/
 │   ├── __tests__/
 │   │   ├── app/
+│   │   │   └── auth_routing_guards.test.ts
 │   │   ├── components/
 │   │   │   ├── chat_input_bar.voice.test.ts
 │   │   │   ├── message_bubble.selection.test.ts
@@ -708,6 +700,7 @@ chatbasket/
 │   │   │   │   ├── outbox.send_window.test.ts
 │   │   │   │   └── outbox.staged.test.ts
 │   │   │   ├── sse/
+│   │   │   │   ├── active_chat_sse_badge.native.test.ts
 │   │   │   │   ├── chat.sse.subscriber.e2ee_v3.test.ts
 │   │   │   │   ├── chat.sse.subscriber.failures.test.ts
 │   │   │   │   ├── chat.sse.subscriber.test.ts
@@ -734,6 +727,7 @@ chatbasket/
 │   │   │   │   ├── history_sync.test.ts
 │   │   │   │   ├── home_preview_status.test.ts
 │   │   │   │   ├── is_contactable.test.ts
+│   │   │   │   ├── late_tombstone_after_persist.test.ts
 │   │   │   │   ├── local_unread_count.test.ts
 │   │   │   │   ├── manual_retry_download.test.ts
 │   │   │   │   ├── media_preview_hydration.test.ts
@@ -765,6 +759,7 @@ chatbasket/
 │   │   │   ├── auth.logout_stream_stop.test.ts
 │   │   │   ├── cancel_send.storage.native.test.ts
 │   │   │   ├── cancel_send.storage.web.test.ts
+│   │   │   ├── chat.merge.policy.test.ts
 │   │   │   ├── chat.storage.localSeq.test.ts
 │   │   │   ├── chat.storage.merge.test.ts
 │   │   │   ├── chat_list_tick_normalize.test.ts
@@ -812,7 +807,7 @@ chatbasket/
 │   │   ├── (auth)/
 │   │   │   ├── auth-verify.tsx
 │   │   │   ├── auth.tsx
-│   │   │   └── index.tsx
+│   │   │   └── welcome.tsx
 │   │   ├── personal/
 │   │   │   ├── contacts/
 │   │   │   │   ├── blocks/

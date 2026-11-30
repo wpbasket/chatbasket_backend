@@ -74,7 +74,7 @@ $$\mathbf{\text{Backend Wire Bytes} = (N \times \text{Multiplier}) + 918}$$
 
 ## 4. Empirical Live Verification Matrix
 
-All formulas were tested live through the real browser client (`:8081`) to the Go backend (`:8080`) connected to Neon PostgreSQL:
+All formulas were tested live through the real browser client (`:8081`) to the Go backend (`:8080`) connected to PostgreSQL:
 
 | Test Case | Input Size ($N$) | Formula Prediction | Actual Backend Log | Accuracy | SSE Event Size | SSE Routing Path |
 |---|---|:---:|:---:|:---:|:---:|:---:|

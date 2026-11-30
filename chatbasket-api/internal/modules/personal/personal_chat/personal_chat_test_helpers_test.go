@@ -182,3 +182,17 @@ func insertLiveUsers(t *testing.T, ctx context.Context, pool *pgxpool.Pool, name
 	require.NoError(t, err)
 	return u1, u2
 }
+
+// insertLiveSession inserts an active session row for userID so sync-action
+// fanout queries find real target_session_id targets in live PostgreSQL tests.
+func insertLiveSession(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID, isCentral bool) uuid.UUID {
+	t.Helper()
+	sessionID := uuid.New()
+	tokenHash := fmt.Sprintf("live-token-%s", sessionID)
+	_, err := pool.Exec(ctx, `
+		INSERT INTO sessions (id, auth_user_id, token_hash, is_central, expires_at, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, now() + interval '1 day', now(), now())`,
+		sessionID, userID, tokenHash, isCentral)
+	require.NoError(t, err)
+	return sessionID
+}

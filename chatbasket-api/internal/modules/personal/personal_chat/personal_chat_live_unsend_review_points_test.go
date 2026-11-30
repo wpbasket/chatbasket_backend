@@ -18,10 +18,12 @@ import (
 // liveUnsendFixture inserts an unsend-ready chat: one sender, one recipient,
 // messageCount unread text messages, and the last message as the chat preview.
 type liveUnsendFixture struct {
-	chatID      uuid.UUID
-	senderID    uuid.UUID
-	recipientID uuid.UUID
-	messageIDs  []uuid.UUID
+	chatID             uuid.UUID
+	senderID           uuid.UUID
+	recipientID        uuid.UUID
+	senderSessionID    uuid.UUID
+	recipientSessionID uuid.UUID
+	messageIDs         []uuid.UUID
 }
 
 func insertLiveUnsendFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, emailPrefix string, messageCount int) liveUnsendFixture {
@@ -30,6 +32,8 @@ func insertLiveUnsendFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 
 	f := liveUnsendFixture{chatID: uuid.New()}
 	f.senderID, f.recipientID = insertLiveUsers(t, ctx, pool, "UnsendLive", emailPrefix)
+	f.senderSessionID = insertLiveSession(t, ctx, pool, f.senderID, true)
+	f.recipientSessionID = insertLiveSession(t, ctx, pool, f.recipientID, true)
 
 	for i := 0; i < messageCount; i++ {
 		f.messageIDs = append(f.messageIDs, uuid.New())
@@ -75,6 +79,7 @@ func insertLiveUnsendFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 		_, _ = pool.Exec(bg, `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, f.senderID, f.recipientID)
 		_, _ = pool.Exec(bg, `DELETE FROM messages WHERE chat_id = $1`, f.chatID)
 		_, _ = pool.Exec(bg, `DELETE FROM chats WHERE id = $1`, f.chatID)
+		_, _ = pool.Exec(bg, `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, f.senderID, f.recipientID)
 		_, _ = pool.Exec(bg, `DELETE FROM users WHERE id IN ($1, $2)`, f.senderID, f.recipientID)
 		_, _ = pool.Exec(bg, `DELETE FROM auth_users WHERE id IN ($1, $2)`, f.senderID, f.recipientID)
 	})
@@ -82,7 +87,7 @@ func insertLiveUnsendFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 	return f
 }
 
-// TestUnsendMessage_LiveNeonConcurrentDoubleUnsend proves review point 4 on a
+// TestUnsendMessage_LiveDBConcurrentDoubleUnsend proves review point 4 on a
 // real database. The chat row is locked first, so both unsend requests complete
 // their upfront eligibility lookup and then block. When the lock is released
 // they run one after the other, exactly like two devices unsending at the same
@@ -93,7 +98,7 @@ func insertLiveUnsendFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 // one request reports the IDs as newly unsent, the recipient's unread counter
 // ends at 1 (the extra never-unsent message), and exactly one recipient
 // 'unsend' sync action is inserted.
-func TestUnsendMessage_LiveNeonConcurrentDoubleUnsend(t *testing.T) {
+func TestUnsendMessage_LiveDBConcurrentDoubleUnsend(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		targets int
@@ -141,7 +146,7 @@ func TestUnsendMessage_LiveNeonConcurrentDoubleUnsend(t *testing.T) {
 				out, err := svc.UnsendMessageHandler(raceCtx, &UnsendMessagePayload{MessageIDs: targetIDStrings}, kit.UserId{
 					UuidUserId:   f.senderID,
 					StringUserId: f.senderID.String(),
-				}, true)
+				}, f.senderSessionID)
 				results <- unsendResult{out: out, err: err}
 			}
 			go call()
@@ -214,10 +219,10 @@ func TestUnsendMessage_LiveNeonConcurrentDoubleUnsend(t *testing.T) {
 	}
 }
 
-// TestUnsendSQL_LiveNeonRepeatedUpdateIsIdempotent proves both UPDATE
+// TestUnsendSQL_LiveDBRepeatedUpdateIsIdempotent proves both UPDATE
 // statements ignore rows that are already unsent, so a repeated unsend cannot
 // report the same row again (review point 4).
-func TestUnsendSQL_LiveNeonRepeatedUpdateIsIdempotent(t *testing.T) {
+func TestUnsendSQL_LiveDBRepeatedUpdateIsIdempotent(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 	f := insertLiveUnsendFixture(t, ctx, pool, "unsend-repeat-", 2)
 	store := personal_chat_store.New(pool)
@@ -247,10 +252,10 @@ func TestUnsendSQL_LiveNeonRepeatedUpdateIsIdempotent(t *testing.T) {
 	assert.Equal(t, 2, unsent)
 }
 
-// TestUnsendSQL_LiveNeonBatchQueriesHandleSingleRow checks point 6's claim that
+// TestUnsendSQL_LiveDBBatchQueriesHandleSingleRow checks point 6's claim that
 // the batch UPDATE and batch preview UPDATE behave correctly with exactly one
 // ID, so the dedicated single-row statements are not required for correctness.
-func TestUnsendSQL_LiveNeonBatchQueriesHandleSingleRow(t *testing.T) {
+func TestUnsendSQL_LiveDBBatchQueriesHandleSingleRow(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 	f := insertLiveUnsendFixture(t, ctx, pool, "unsend-single-batch-", 1)
 	store := personal_chat_store.New(pool)

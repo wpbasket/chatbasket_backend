@@ -232,7 +232,7 @@ func TestCleanupQRLoginRequests_Live_EarlyExit(t *testing.T) {
 	// Scenario 2: Small batch (5 expired rows < 5000)
 	_, err = pool.Exec(ctx, `
 		INSERT INTO qr_login_requests (id, auth_user_id, status, expires_at, created_at, updated_at)
-		SELECT gen_random_uuid(), $1, 'PENDING', now() - interval '1 hour', now() - interval '2 hours', now() - interval '2 hours'
+		SELECT uuidv7(), $1, 'PENDING', now() - interval '1 hour', now() - interval '2 hours', now() - interval '2 hours'
 		FROM generate_series(1, 5)
 	`, testUser)
 	require.NoError(t, err)
@@ -255,7 +255,7 @@ func TestCleanupQRLoginRequests_Live_EarlyExit(t *testing.T) {
 //
 // The exact soft-cutoff point is covered deterministically by
 // TestCleanupQRLoginRequests_BudgetSoftLimit. This live test only asserts
-// whole-batch progress so it does not depend on Neon latency.
+// whole-batch progress so it does not depend on database latency.
 func TestCleanupQRLoginRequests_Live_BatchedBacklogAndNextRun(t *testing.T) {
 	pool, svc := setupIntegrationDB(t)
 	ctx := context.Background()
@@ -269,7 +269,7 @@ func TestCleanupQRLoginRequests_Live_BatchedBacklogAndNextRun(t *testing.T) {
 	// Insert 12,000 expired rows (requires 3 batches: 5000 + 5000 + 2000)
 	_, err := pool.Exec(ctx, `
 		INSERT INTO qr_login_requests (id, auth_user_id, status, expires_at, created_at, updated_at)
-		SELECT gen_random_uuid(), $1, 'PENDING', now() - interval '1 hour', now() - interval '2 hours', now() - interval '2 hours'
+		SELECT uuidv7(), $1, 'PENDING', now() - interval '1 hour', now() - interval '2 hours', now() - interval '2 hours'
 		FROM generate_series(1, 12000)
 	`, testUser)
 	require.NoError(t, err)

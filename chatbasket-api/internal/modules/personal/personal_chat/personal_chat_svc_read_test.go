@@ -375,7 +375,7 @@ func TestMarkChatRead_ChatComesFromMessageRows(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestUnsendMessage_SyncActionError_FailsTransactionAndAborts verifies that if CreateSyncAction fails,
+// TestUnsendMessage_SyncActionError_FailsTransactionAndAborts verifies that if CreateUnsendSyncActions fails,
 // UnsendMessageHandler aborts immediately and returns a server_error instead of swallowing the failure.
 
 // TestAcknowledgeAndReadBatch_RejectsCrossChat verifies:

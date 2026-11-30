@@ -86,12 +86,16 @@ func TestMarkChatRead_ReturnsFreshReadAt(t *testing.T) {
 		"readAt must be newer than the pre-transaction updated_at (before=%s returned=%s)", staleUpdatedAt, returned)
 }
 
-func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
+func TestDeleteMessageForMe_LiveDBBatchExecution(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	chatID := uuid.New()
 
 	u1, u2 := insertLiveUsers(t, ctx, pool, "Live", "")
+	u1CallerSess := insertLiveSession(t, ctx, pool, u1, false)
+	_ = insertLiveSession(t, ctx, pool, u1, true) // second session that receives delete_for_me sync action
+	u2CallerSess := insertLiveSession(t, ctx, pool, u2, false)
+	_ = insertLiveSession(t, ctx, pool, u2, true) // second session that receives delete_for_me sync action
 
 	_, err := pool.Exec(ctx, `
 		INSERT INTO chats (id, participant_1_id, participant_2_id, p1_last_message_content, p1_last_message_type, p2_last_message_content, p2_last_message_type, created_at, updated_at)
@@ -100,9 +104,10 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	require.NoError(t, err)
 
 	defer func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id = $1`, u1)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM messages WHERE chat_id = $1`, chatID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
 	}()
@@ -151,12 +156,12 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false)
+	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, u1CallerSess)
 	duration := time.Since(start)
 	require.NoError(t, err)
 
-	t.Logf(">>> 100-message batch DeleteMessageForMe execution time over Neon DB: %v <<<", duration)
-	require.Less(t, duration, 10*time.Second, "Batch execution must finish in under 10 seconds over remote Neon DB")
+	t.Logf(">>> 100-message batch DeleteMessageForMe execution time over Postgres DB: %v <<<", duration)
+	require.Less(t, duration, 10*time.Second, "Batch execution must finish in under 10 seconds over remote Postgres DB")
 
 	// 1. Verify sender soft deletes (50 rows)
 	var senderDeletedCount int
@@ -202,7 +207,7 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	require.ElementsMatch(t, expectedStrIDs, sap.MessageIDs)
 
 	// 6. Test Idempotency: Second DeleteMessageForMe by u1 should be a no-op (0 new sync actions, 0 errors)
-	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false)
+	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, u1CallerSess)
 	require.NoError(t, err)
 
 	var u1SyncAfterRepeat int
@@ -211,7 +216,7 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	require.Equal(t, 1, u1SyncAfterRepeat, "Repeated delete by u1 must not create duplicate sync actions")
 
 	// 7. Delete by u2 (second participant)
-	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, false)
+	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, u2CallerSess)
 	require.NoError(t, err)
 
 	var u2SyncCount int
@@ -226,7 +231,7 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	require.Equal(t, 100, bothDeletedCount, "All 100 messages must have deleted_by_sender=TRUE and deleted_by_recipient=TRUE")
 
 	// 8. Test Idempotency for u2: Repeat call by u2 is a no-op
-	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, false)
+	_, err = svc.DeleteMessageForMe(ctx, messageIDs, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, u2CallerSess)
 	require.NoError(t, err)
 
 	var u2SyncAfterRepeat int
@@ -245,7 +250,7 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 	}, 40*time.Second, 50*time.Millisecond, "async relay cleanup must strip all payloads")
 }
 
-// TestDeleteMessageForMe_LiveNeon_RelayCleanupAndSyncActionChatID verifies on a
+// TestDeleteMessageForMe_LiveDB_RelayCleanupAndSyncActionChatID verifies on a
 // real Postgres database:
 //  1. Finding 1: when DeleteMessageForMe flips the caller's primary flag from
 //     false -> true and the other participant's primary flag is already true,
@@ -255,11 +260,14 @@ func TestDeleteMessageForMe_LiveNeonBatchExecution(t *testing.T) {
 //  2. Finding 2: secondary-created delete_for_me sync actions include chatId for
 //     existing/expired messages (so block cleanup removes them) while purged
 //     Category 4 IDs keep chatId omitted.
-func TestDeleteMessageForMe_LiveNeon_RelayCleanupAndSyncActionChatID(t *testing.T) {
+func TestDeleteMessageForMe_LiveDB_RelayCleanupAndSyncActionChatID(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	chatID := uuid.New()
 	u1, u2 := insertLiveUsers(t, ctx, pool, "DelFix", "delfix-")
+	u1CallerSess := insertLiveSession(t, ctx, pool, u1, false)
+	_ = insertLiveSession(t, ctx, pool, u1, true)
+	u2CallerSess := insertLiveSession(t, ctx, pool, u2, false)
 
 	_, err := pool.Exec(ctx, `
 		INSERT INTO chats (id, participant_1_id, participant_2_id, created_at, updated_at)
@@ -271,6 +279,7 @@ func TestDeleteMessageForMe_LiveNeon_RelayCleanupAndSyncActionChatID(t *testing.
 		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM messages WHERE chat_id = $1`, chatID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
 	}()
@@ -311,12 +320,12 @@ func TestDeleteMessageForMe_LiveNeon_RelayCleanupAndSyncActionChatID(t *testing.
 		PendingUploads:     &mockPendingUploadsChat{},
 	}
 
-	// Secondary caller u1 deletes sender text, sender media, unreceived keep-text, expired, and purged IDs.
-	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgSenderText, msgSenderMedia, msgKeepText, msgExpired, msgPurged}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false)
+	// Caller session u1 deletes sender text, sender media, unreceived keep-text, expired, and purged IDs.
+	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgSenderText, msgSenderMedia, msgKeepText, msgExpired, msgPurged}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, u1CallerSess)
 	require.NoError(t, err)
 
-	// Secondary caller u2 deletes msgRecipText.
-	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgRecipText}, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, false)
+	// Caller session u2 deletes msgRecipText.
+	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgRecipText}, kit.UserId{UuidUserId: u2, StringUserId: u2.String()}, u2CallerSess)
 	require.NoError(t, err)
 
 	// Wait for async relay cleanup to strip msgSenderText, msgSenderMedia, and msgRecipText.
@@ -390,7 +399,7 @@ func TestDeleteMessageForMe_LiveNeon_RelayCleanupAndSyncActionChatID(t *testing.
 //     never acknowledged them.
 //   - Unexpired media rows selected only because both primaries acknowledged are
 //     not deleted; they keep their row and only have the payload stripped.
-func TestCleanupExpiredMessages_LiveNeonExpiredFileRowsDeleted(t *testing.T) {
+func TestCleanupExpiredMessages_LiveDBExpiredFileRowsDeleted(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	chatID := uuid.New()
@@ -473,10 +482,10 @@ func bytesCompareUUID(a, b uuid.UUID) int {
 	return 0
 }
 
-// TestDeleteMessageForMe_LiveNeonInterleavedAckRace pins post-UPDATE RETURNING behavior:
+// TestDeleteMessageForMe_LiveDBInterleavedAckRace pins post-UPDATE RETURNING behavior:
 // if delivered_to_recipient_primary flips TRUE after GetMessagesForDeleteForMeBatch reads
 // FALSE and before MarkMessagesDeletedBySenderBatch commits, relay cleanup must still strip the message.
-func TestDeleteMessageForMe_LiveNeonInterleavedAckRace(t *testing.T) {
+func TestDeleteMessageForMe_LiveDBInterleavedAckRace(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	u1, u2 := insertLiveUsers(t, ctx, pool, "DelRace", "delrace-")
@@ -531,7 +540,7 @@ func TestDeleteMessageForMe_LiveNeonInterleavedAckRace(t *testing.T) {
 
 	delDone := make(chan error, 1)
 	go func() {
-		_, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false)
+		_, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, uuid.New())
 		delDone <- delErr
 	}()
 
@@ -562,10 +571,10 @@ func TestDeleteMessageForMe_LiveNeonInterleavedAckRace(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "interleaved primary ACK must still result in payload strip")
 }
 
-// TestDeleteMessageForMe_LiveNeonInterleavedReadAckRace pins that if read_acked_by_sender
+// TestDeleteMessageForMe_LiveDBInterleavedReadAckRace pins that if read_acked_by_sender
 // becomes TRUE while MarkMessagesDeletedBySenderBatch waits for the row lock,
 // post-UPDATE RETURNING sees both read flags TRUE and hard-deletes the row.
-func TestDeleteMessageForMe_LiveNeonInterleavedReadAckRace(t *testing.T) {
+func TestDeleteMessageForMe_LiveDBInterleavedReadAckRace(t *testing.T) {
 	ctx, pool := newLivePool(t, 60*time.Second)
 
 	u1, u2 := insertLiveUsers(t, ctx, pool, "ReadRace", "readrace-")
@@ -622,7 +631,7 @@ func TestDeleteMessageForMe_LiveNeonInterleavedReadAckRace(t *testing.T) {
 
 	delDone := make(chan error, 1)
 	go func() {
-		_, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false)
+		_, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, uuid.New())
 		delDone <- delErr
 	}()
 
@@ -649,9 +658,9 @@ func TestDeleteMessageForMe_LiveNeonInterleavedReadAckRace(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "interleaved read_acked_by_sender=TRUE must hard-delete message row")
 }
 
-// TestDeleteMessageForMe_LiveNeonConcurrentAckVsDeleteForMe runs concurrent
+// TestDeleteMessageForMe_LiveDBConcurrentAckVsDeleteForMe runs concurrent
 // AcknowledgeDeliveryBatch and DeleteMessageForMe pairs and verifies zero unstripped leftovers.
-func TestDeleteMessageForMe_LiveNeonConcurrentAckVsDeleteForMe(t *testing.T) {
+func TestDeleteMessageForMe_LiveDBConcurrentAckVsDeleteForMe(t *testing.T) {
 	ctx, pool := newLivePool(t, 120*time.Second)
 
 	u1, u2 := insertLiveUsers(t, ctx, pool, "ConcRace", "concrace-")
@@ -714,7 +723,7 @@ func TestDeleteMessageForMe_LiveNeonConcurrentAckVsDeleteForMe(t *testing.T) {
 		go func(id uuid.UUID) {
 			defer wg.Done()
 			<-start
-			if _, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{id}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, false); delErr != nil {
+			if _, delErr := svc.DeleteMessageForMe(ctx, []uuid.UUID{id}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, uuid.New()); delErr != nil {
 				errCh <- fmt.Errorf("delete for me %s: %w", id, delErr)
 			}
 		}(msgIDs[i])
@@ -738,4 +747,339 @@ func TestDeleteMessageForMe_LiveNeonConcurrentAckVsDeleteForMe(t *testing.T) {
 		}
 		return bothTrueUnstripped == 0
 	}, 10*time.Second, 100*time.Millisecond, "all concurrently acked+deleted messages must be stripped")
+}
+
+// TestSyncActions_LiveDBMultiDeviceFanoutAndPerSessionAck verifies end-to-end on
+// real PostgreSQL that:
+//  1. Deleting on Primary fans out delete_for_me sync actions to all other active
+//     sessions (Secondary A & Secondary B) and excludes Primary + expired sessions.
+//  2. Secondary A acknowledging its sync action deletes ONLY Secondary A's row.
+//  3. Secondary B still receives and acknowledges its own row independently.
+func TestSyncActions_LiveDBMultiDeviceFanoutAndPerSessionAck(t *testing.T) {
+	ctx, pool := newLivePool(t, 60*time.Second)
+
+	u1, u2 := insertLiveUsers(t, ctx, pool, "MultiSync", "multisync-")
+	chatID := uuid.New()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO chats (id, participant_1_id, participant_2_id, created_at, updated_at)
+		VALUES ($1, $2, $3, now(), now())`, chatID, u1, u2)
+	require.NoError(t, err)
+
+	primarySess := insertLiveSession(t, ctx, pool, u1, true)
+	secondarySessA := insertLiveSession(t, ctx, pool, u1, false)
+	secondarySessB := insertLiveSession(t, ctx, pool, u1, false)
+	expiredSess := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO sessions (id, auth_user_id, token_hash, is_central, expires_at, created_at, updated_at)
+		VALUES ($1, $2, $3, false, now() - interval '1 hour', now() - interval '2 hours', now())`,
+		expiredSess, u1, fmt.Sprintf("live-expired-token-%s", expiredSess))
+	require.NoError(t, err)
+
+	defer func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM messages WHERE chat_id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
+	}()
+
+	msgID := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO messages (
+			id, chat_id, sender_id, recipient_id, content, message_type,
+			sender_session_id,
+			delivered_to_recipient, delivered_to_recipient_primary, synced_to_sender_primary,
+			deleted_by_sender, deleted_by_recipient,
+			expires_at, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, 'multi-device-msg', 'text',
+			$5,
+			FALSE, FALSE, TRUE,
+			FALSE, FALSE,
+			now() + interval '1 day', now(), now()
+		)`, msgID, chatID, u1, u2, primarySess)
+	require.NoError(t, err)
+
+	store := personal_chat_store.New(pool)
+	svc := &chatService{
+		Pool:            pool,
+		PostgresQuerier: store,
+		PostgresQueries: store,
+		PendingUploads:  &mockPendingUploadsChat{},
+	}
+
+	u1ID := kit.UserId{UuidUserId: u1, StringUserId: u1.String()}
+	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, u1ID, primarySess)
+	require.NoError(t, err)
+
+	primaryActions, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, primarySess)
+	require.NoError(t, err)
+	require.Empty(t, primaryActions.Actions, "caller primary session must not receive its own sync action")
+
+	var expiredActionCount int
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT count(*) FROM message_sync_actions WHERE target_session_id = $1`, expiredSess).Scan(&expiredActionCount))
+	require.Equal(t, 0, expiredActionCount, "expired session must not receive a sync action")
+
+	secAActions, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, secondarySessA)
+	require.NoError(t, err)
+	require.Len(t, secAActions.Actions, 1)
+
+	secBActions, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, secondarySessB)
+	require.NoError(t, err)
+	require.Len(t, secBActions.Actions, 1)
+	require.NotEqual(t, secAActions.Actions[0].Id, secBActions.Actions[0].Id, "each session must receive its own distinct sync action row")
+
+	// Cross-session ACK attempt must NOT delete Secondary B's action.
+	require.NoError(t, svc.AcknowledgeSyncActionHandler(ctx, &AcknowledgeSyncActionPayload{ActionID: secBActions.Actions[0].Id}, u1ID, secondarySessA))
+	secBStillPending, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, secondarySessB)
+	require.NoError(t, err)
+	require.Len(t, secBStillPending.Actions, 1)
+
+	// Secondary A ACKs its own action; Secondary B retains its own until Secondary B ACKs.
+	require.NoError(t, svc.AcknowledgeSyncActionHandler(ctx, &AcknowledgeSyncActionPayload{ActionID: secAActions.Actions[0].Id}, u1ID, secondarySessA))
+	secAAfterAck, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, secondarySessA)
+	require.NoError(t, err)
+	require.Empty(t, secAAfterAck.Actions)
+
+	require.NoError(t, svc.AcknowledgeSyncActionHandler(ctx, &AcknowledgeSyncActionPayload{ActionID: secBActions.Actions[0].Id}, u1ID, secondarySessB))
+	secBAfterAck, err := svc.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{Limit: 10}, u1ID, secondarySessB)
+	require.NoError(t, err)
+	require.Empty(t, secBAfterAck.Actions)
+}
+
+// TestSyncActions_LiveDBExecRowsCounts verifies on real PostgreSQL that
+// sqlc :execrows returns exact queued row counts (0 for single/zero-session targets,
+// N for N other active sessions, M*N for batched cross-join) without erroring on 0 rows.
+func TestSyncActions_LiveDBExecRowsCounts(t *testing.T) {
+	ctx, pool := newLivePool(t, 60*time.Second)
+
+	u1, u2 := insertLiveUsers(t, ctx, pool, "ExecRows", "execrows-")
+	u1Pri := insertLiveSession(t, ctx, pool, u1, true)
+	defer func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
+	}()
+
+	store := personal_chat_store.New(pool)
+	chatID := uuid.New()
+	payload := fmt.Appendf(nil, `{"messageIds":["%s"],"chatId":"%s"}`, uuid.New(), chatID)
+
+	// 1. Single-device u1 excluding self + zero-session u2 -> 0 rows, nil error.
+	n0Batch, err := store.CreateDeleteForMeSyncActions(ctx, personal_chat_store.CreateDeleteForMeSyncActionsParams{
+		Payloads:         []string{string(payload)},
+		UserID:           u1,
+		ExcludeSessionID: u1Pri,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), n0Batch)
+
+	n0Recip, err := store.CreateUnsendSyncActions(ctx, personal_chat_store.CreateUnsendSyncActionsParams{
+		UserID:           u2,
+		ActionType:       "unsend",
+		Payload:          payload,
+		ExcludeSessionID: nil,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), n0Recip)
+
+	// 2. Add 2 active other sessions to u1 + 1 expired -> CreateUnsendSyncActions returns 2, batch of 2 payloads returns 4.
+	_ = insertLiveSession(t, ctx, pool, u1, false)
+	_ = insertLiveSession(t, ctx, pool, u1, false)
+	expiredID := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO sessions (id, auth_user_id, token_hash, is_central, expires_at, created_at, updated_at)
+		VALUES ($1, $2, $3, false, now() - interval '1 hour', now() - interval '2 hours', now())`,
+		expiredID, u1, fmt.Sprintf("live-expired-%s", expiredID))
+	require.NoError(t, err)
+
+	n2, err := store.CreateUnsendSyncActions(ctx, personal_chat_store.CreateUnsendSyncActionsParams{
+		UserID:           u1,
+		ActionType:       "unsend",
+		Payload:          payload,
+		ExcludeSessionID: &u1Pri,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n2)
+
+	payload2 := fmt.Sprintf(`{"messageIds":["%s"]}`, uuid.New())
+	n4, err := store.CreateDeleteForMeSyncActions(ctx, personal_chat_store.CreateDeleteForMeSyncActionsParams{
+		Payloads:         []string{string(payload), payload2},
+		UserID:           u1,
+		ExcludeSessionID: u1Pri,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(4), n4)
+}
+
+// TestSyncActions_LiveDBLogoutCascade verifies on real PostgreSQL that deleting
+// sessions cascades to their per-session sync actions. Both logout paths reduce
+// to plain DELETEs on sessions: single-session logout uses DeleteSessionByToken
+// (session id/token scoped) and all-sessions logout uses DeleteAllUserSessions
+// (auth_user_id scoped). The migration's target_session_id FK must remove only
+// the matching session's rows and leave every other session's rows intact.
+func TestSyncActions_LiveDBLogoutCascade(t *testing.T) {
+	ctx, pool := newLivePool(t, 60*time.Second)
+
+	u1, u2 := insertLiveUsers(t, ctx, pool, "LogoutCascade", "logoutcascade-")
+	primarySess := insertLiveSession(t, ctx, pool, u1, true)
+	secondarySessA := insertLiveSession(t, ctx, pool, u1, false)
+	secondarySessB := insertLiveSession(t, ctx, pool, u1, false)
+
+	chatID := uuid.New()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO chats (id, participant_1_id, participant_2_id, created_at, updated_at)
+		VALUES ($1, $2, $3, now(), now())`, chatID, u1, u2)
+	require.NoError(t, err)
+
+	msgID := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO messages (
+			id, chat_id, sender_id, recipient_id, content, message_type,
+			sender_session_id,
+			delivered_to_recipient, delivered_to_recipient_primary, synced_to_sender_primary,
+			deleted_by_sender, deleted_by_recipient,
+			expires_at, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, 'logout-cascade-msg', 'text',
+			$5,
+			FALSE, FALSE, FALSE,
+			FALSE, FALSE,
+			now() + interval '1 day', now(), now()
+		)`, msgID, chatID, u2, u1, primarySess)
+	require.NoError(t, err)
+
+	defer func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM messages WHERE chat_id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id = $1`, chatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2)`, u1, u2)
+	}()
+
+	store := personal_chat_store.New(pool)
+	svc := &chatService{
+		Pool:            pool,
+		PostgresQuerier: store,
+		PostgresQueries: store,
+		PendingUploads:  &mockPendingUploadsChat{},
+	}
+
+	// The caller (primary) deletes for me: rows fan out to the two secondaries.
+	_, err = svc.DeleteMessageForMe(ctx, []uuid.UUID{msgID}, kit.UserId{UuidUserId: u1, StringUserId: u1.String()}, primarySess)
+	require.NoError(t, err)
+
+	countForSession := func(sessionID uuid.UUID) int {
+		var count int
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT count(*) FROM message_sync_actions WHERE target_session_id = $1`, sessionID).Scan(&count))
+		return count
+	}
+	require.Equal(t, 1, countForSession(secondarySessA))
+	require.Equal(t, 1, countForSession(secondarySessB))
+
+	// Single-session logout: DeleteSessionByToken is a plain DELETE on sessions.
+	_, err = pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, secondarySessA)
+	require.NoError(t, err)
+	require.Equal(t, 0, countForSession(secondarySessA), "single-session logout must cascade its own sync action")
+	require.Equal(t, 1, countForSession(secondarySessB), "other sessions must keep their own sync action")
+
+	// All-sessions logout: DeleteAllUserSessions is a plain DELETE scoped to auth_user_id.
+	_, err = pool.Exec(ctx, `DELETE FROM sessions WHERE auth_user_id = $1`, u1)
+	require.NoError(t, err)
+	require.Equal(t, 0, countForSession(secondarySessB), "all-sessions logout must cascade every remaining sync action")
+}
+
+// TestSyncActions_LiveDBBlockCleanupPerSessionRows verifies on real PostgreSQL
+// that the blocked-user cleanup removes every per-session delete_for_me row
+// whose payload chatId belongs to a blocked pair, while rows for other chats
+// survive. The cleanup query is chat-scoped (not target-session-scoped), so it
+// must sweep all session targets for the blocked chat in one batch.
+func TestSyncActions_LiveDBBlockCleanupPerSessionRows(t *testing.T) {
+	ctx, pool := newLivePool(t, 60*time.Second)
+
+	u1, u2 := insertLiveUsers(t, ctx, pool, "BlockSync", "blocksync-")
+	u3, u4 := insertLiveUsers(t, ctx, pool, "BlockSyncPeer", "blocksyncpeer-")
+
+	primarySess := insertLiveSession(t, ctx, pool, u1, true)
+	_ = insertLiveSession(t, ctx, pool, u1, false)
+	_ = insertLiveSession(t, ctx, pool, u1, false)
+
+	blockedChatID := uuid.New()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO chats (id, participant_1_id, participant_2_id, created_at, updated_at)
+		VALUES ($1, $2, $3, now(), now())`, blockedChatID, u1, u2)
+	require.NoError(t, err)
+
+	otherP1, otherP2 := u1, u3
+	if bytesCompareUUID(otherP1, otherP2) > 0 {
+		otherP1, otherP2 = otherP2, otherP1
+	}
+	otherChatID := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO chats (id, participant_1_id, participant_2_id, created_at, updated_at)
+		VALUES ($1, $2, $3, now(), now())`, otherChatID, otherP1, otherP2)
+	require.NoError(t, err)
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO user_blocks (id, blocker_user_id, blocked_user_id, created_at, updated_at)
+		VALUES ($1, $2, $3, now(), now())`, uuid.New(), u1, u2)
+	require.NoError(t, err)
+
+	defer func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM message_sync_actions WHERE user_id IN ($1, $2, $3, $4)`, u1, u2, u3, u4)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM user_blocks WHERE blocker_user_id = $1 AND blocked_user_id = $2`, u1, u2)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM chats WHERE id IN ($1, $2)`, blockedChatID, otherChatID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sessions WHERE auth_user_id IN ($1, $2, $3, $4)`, u1, u2, u3, u4)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2, $3, $4)`, u1, u2, u3, u4)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM auth_users WHERE id IN ($1, $2, $3, $4)`, u1, u2, u3, u4)
+	}()
+
+	store := personal_chat_store.New(pool)
+	blockedPayload := fmt.Sprintf(`{"messageIds":["%s"],"chatId":"%s"}`, uuid.New(), blockedChatID)
+	otherPayload := fmt.Sprintf(`{"messageIds":["%s"],"chatId":"%s"}`, uuid.New(), otherChatID)
+	created, err := store.CreateDeleteForMeSyncActions(ctx, personal_chat_store.CreateDeleteForMeSyncActionsParams{
+		Payloads:         []string{blockedPayload, otherPayload},
+		UserID:           u1,
+		ExcludeSessionID: primarySess,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(4), created, "2 payloads x 2 non-caller active sessions")
+
+	actionIDsForChat := func(chatID uuid.UUID) []uuid.UUID {
+		rows, err := pool.Query(ctx,
+			`SELECT id FROM message_sync_actions WHERE user_id = $1 AND payload->>'chatId' = $2`,
+			u1, chatID.String())
+		require.NoError(t, err)
+		defer rows.Close()
+		var ids []uuid.UUID
+		for rows.Next() {
+			var id uuid.UUID
+			require.NoError(t, rows.Scan(&id))
+			ids = append(ids, id)
+		}
+		require.NoError(t, rows.Err())
+		return ids
+	}
+
+	blockedIDs := actionIDsForChat(blockedChatID)
+	otherIDs := actionIDsForChat(otherChatID)
+	require.Len(t, blockedIDs, 2, "both non-caller sessions must have a row for the blocked chat")
+	require.Len(t, otherIDs, 2, "both non-caller sessions must have a row for the non-blocked chat")
+
+	deleted, err := store.CleanupSyncActionsForBlockedUsersBatch(ctx, 100)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, deleted, int64(2))
+
+	var remainingBlocked, remainingOther int
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM message_sync_actions WHERE id = ANY($1::uuid[])`, blockedIDs).Scan(&remainingBlocked))
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM message_sync_actions WHERE id = ANY($1::uuid[])`, otherIDs).Scan(&remainingOther))
+	require.Equal(t, 0, remainingBlocked, "blocked-chat cleanup must remove every per-session row")
+	require.Equal(t, 2, remainingOther, "non-blocked-chat rows must survive cleanup")
 }

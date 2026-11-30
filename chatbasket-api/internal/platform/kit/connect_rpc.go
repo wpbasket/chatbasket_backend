@@ -59,7 +59,7 @@ func GetConnectRpcSessionID(ctx context.Context) (string, error) {
 // GetConnectRpcSessionUUID helper extracts the session database UUID from the context.
 func GetConnectRpcSessionUUID(ctx context.Context) (uuid.UUID, error) {
 	data, ok := ctx.Value(CtxSessionData).(SessionData)
-	if !ok {
+	if !ok || data.SessionUUID == uuid.Nil {
 		return uuid.Nil, NewError(http.StatusUnauthorized, "unauthorized", "session UUID context missing or invalid")
 	}
 	return data.SessionUUID, nil

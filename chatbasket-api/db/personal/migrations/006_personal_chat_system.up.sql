@@ -263,10 +263,11 @@ CREATE TABLE IF NOT EXISTS message_sync_actions (
     user_id UUID NOT NULL,
     action_type TEXT NOT NULL,
     payload JSONB NOT NULL,
-    delivered_to_primary BOOLEAN NOT NULL DEFAULT FALSE,
+    target_session_id UUID NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     CONSTRAINT fk_sync_actions_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    CONSTRAINT fk_sync_actions_target_session FOREIGN KEY (target_session_id) REFERENCES sessions (id) ON DELETE CASCADE,
     CONSTRAINT ck_sync_action_type CHECK (
         action_type IN ('unsend', 'delete_for_me')
     )
@@ -281,10 +282,9 @@ BEFORE INSERT OR UPDATE ON message_sync_actions
 FOR EACH ROW
 EXECUTE FUNCTION set_timestamps();
 
--- Index for fetching pending actions for a specific user
-CREATE INDEX IF NOT EXISTS idx_sync_actions_user_pending ON message_sync_actions (
-    user_id,
-    delivered_to_primary,
+-- Index for fetching pending actions for a specific session
+CREATE INDEX IF NOT EXISTS idx_sync_actions_session_pending ON message_sync_actions (
+    target_session_id,
     created_at
 );
 

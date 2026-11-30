@@ -379,7 +379,7 @@ func TestUnsendMessage_OnlyForeignRowsAreRejectedWithoutChatLookup(t *testing.T)
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{foreignID.String()},
-	}, caller, true)
+	}, caller, uuid.New())
 
 	require.NoError(t, err, "a foreign message must not produce a 403 that reveals it exists")
 	assert.Equal(t, uuid.Nil, out.ChatID)
@@ -429,7 +429,7 @@ func TestUnsendMessage_RejectsForeignAndExpiredRowsWithoutFailingTheBatch(t *tes
 			readOwnID.String(),
 			missingID.String(),
 		},
-	}, caller, true)
+	}, caller, uuid.New())
 
 	require.NoError(t, err, "rows in other chats that are rejected must not turn the batch into invalid_batch")
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -610,7 +610,7 @@ func TestUnsendMessage_KeptRowInAnotherChatFailsTheWholeRequest(t *testing.T) {
 
 		out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 			MessageIDs: uuidStrings(ids),
-		}, caller, true)
+		}, caller, uuid.New())
 
 		requireInvalidBatch(t, err)
 		assert.Empty(t, out.AcknowledgedIDs)

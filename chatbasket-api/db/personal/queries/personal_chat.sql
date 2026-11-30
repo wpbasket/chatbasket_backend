@@ -655,48 +655,74 @@ LIMIT $1;
 -- Sync Action Operations
 -- ===========================================
 
--- name: CreateSyncAction :one
+-- name: CreateUnsendSyncActions :execrows
 INSERT INTO
     message_sync_actions (
         id,
         user_id,
+        target_session_id,
         action_type,
         payload,
-        created_at
+        created_at,
+        updated_at
     )
-VALUES ($1, $2, $3, $4, now())
-RETURNING
-    *;
+SELECT
+    uuidv7(),
+    s.auth_user_id,
+    s.id,
+    sqlc.arg('action_type'),
+    sqlc.arg('payload'),
+    now(),
+    now()
+FROM sessions s
+WHERE
+    s.auth_user_id = sqlc.arg('user_id')
+    AND s.expires_at > now()
+    AND (
+        sqlc.narg('exclude_session_id')::uuid IS NULL
+        OR s.id <> sqlc.narg('exclude_session_id')::uuid
+    );
 
--- name: CreateSyncActionsBatch :exec
+-- name: CreateDeleteForMeSyncActions :execrows
 INSERT INTO message_sync_actions (
     id,
     user_id,
+    target_session_id,
     action_type,
     payload,
     created_at,
     updated_at
 )
 SELECT
-    gen_random_uuid(),
-    sqlc.arg('user_id'),
+    uuidv7(),
+    s.auth_user_id,
+    s.id,
     'delete_for_me',
     raw_payload::jsonb,
     now(),
     now()
-FROM unnest(sqlc.arg('payloads')::text[]) AS raw_payload;
+FROM sessions s
+CROSS JOIN unnest(sqlc.arg('payloads')::text[]) AS raw_payload
+WHERE
+    s.auth_user_id = sqlc.arg('user_id')
+    AND s.expires_at > now()
+    AND s.id <> sqlc.arg('exclude_session_id');
 
 -- name: GetPendingSyncActions :many
 SELECT *
 FROM message_sync_actions
 WHERE
-    user_id = $1
-    AND delivered_to_primary = FALSE
+    target_session_id = $1
+    AND user_id = $2
 ORDER BY created_at ASC
-LIMIT $2;
+LIMIT $3;
 
 -- name: ConsumeSyncAction :exec
-DELETE FROM message_sync_actions WHERE id = $1;
+DELETE FROM message_sync_actions
+WHERE
+    id = $1
+    AND user_id = $2
+    AND target_session_id = $3;
 
 
 -- ===========================================

@@ -515,7 +515,7 @@ func (s *chatConnectServer) UnsendMessage(ctx context.Context, req *connect.Requ
 		return nil, kit.ParseIntoRpcError(err)
 	}
 
-	isPrimary, err := kit.GetConnectRpcIsPrimary(ctx)
+	sessionUUID, err := kit.GetConnectRpcSessionUUID(ctx)
 	if err != nil {
 		return nil, kit.ParseIntoRpcError(err)
 	}
@@ -530,7 +530,7 @@ func (s *chatConnectServer) UnsendMessage(ctx context.Context, req *connect.Requ
 
 	out, svcErr := s.chatService.UnsendMessageHandler(ctx, &UnsendMessagePayload{
 		MessageIDs: req.Msg.MessageIds,
-	}, userID, isPrimary)
+	}, userID, sessionUUID)
 	if svcErr != nil {
 		return nil, kit.ParseIntoRpcError(svcErr)
 	}
@@ -573,7 +573,7 @@ func (s *chatConnectServer) DeleteMessageForMe(ctx context.Context, req *connect
 		return nil, kit.ParseIntoRpcError(err)
 	}
 
-	isPrimary, err := kit.GetConnectRpcIsPrimary(ctx)
+	sessionUUID, err := kit.GetConnectRpcSessionUUID(ctx)
 	if err != nil {
 		return nil, kit.ParseIntoRpcError(err)
 	}
@@ -588,7 +588,7 @@ func (s *chatConnectServer) DeleteMessageForMe(ctx context.Context, req *connect
 
 	groups, svcErr := s.chatService.DeleteMessageForMeHandler(ctx, &DeleteMessageForMePayload{
 		MessageIDs: req.Msg.MessageIds,
-	}, userID, isPrimary)
+	}, userID, sessionUUID)
 	if svcErr != nil {
 		return nil, kit.ParseIntoRpcError(svcErr)
 	}
@@ -628,13 +628,18 @@ func (s *chatConnectServer) GetSyncActions(ctx context.Context, req *connect.Req
 		return nil, kit.ParseIntoRpcError(err)
 	}
 
+	sessionUUID, err := kit.GetConnectRpcSessionUUID(ctx)
+	if err != nil {
+		return nil, kit.ParseIntoRpcError(err)
+	}
+
 	if req == nil || req.Msg == nil {
 		return nil, kit.ParseIntoRpcError(kit.NewError(http.StatusBadRequest, "bad_request", "invalid request payload"))
 	}
 
 	res, err := s.chatService.GetSyncActionsHandler(ctx, &GetSyncActionsPayload{
 		Limit: req.Msg.Limit,
-	}, userID)
+	}, userID, sessionUUID)
 	if err != nil {
 		return nil, kit.ParseIntoRpcError(err)
 	}
@@ -643,7 +648,12 @@ func (s *chatConnectServer) GetSyncActions(ctx context.Context, req *connect.Req
 }
 
 func (s *chatConnectServer) AcknowledgeSyncAction(ctx context.Context, req *connect.Request[rpc_personal_chatv1.AcknowledgeSyncActionRequest]) (*connect.Response[rpc_common_modelv1.StatusOkay], error) {
-	isPrimary, err := kit.GetConnectRpcIsPrimary(ctx)
+	userID, err := kit.GetConnectRpcUserID(ctx)
+	if err != nil {
+		return nil, kit.ParseIntoRpcError(err)
+	}
+
+	sessionUUID, err := kit.GetConnectRpcSessionUUID(ctx)
 	if err != nil {
 		return nil, kit.ParseIntoRpcError(err)
 	}
@@ -654,7 +664,7 @@ func (s *chatConnectServer) AcknowledgeSyncAction(ctx context.Context, req *conn
 
 	svcErr := s.chatService.AcknowledgeSyncActionHandler(ctx, &AcknowledgeSyncActionPayload{
 		ActionID: req.Msg.ActionId,
-	}, isPrimary)
+	}, userID, sessionUUID)
 	if svcErr != nil {
 		return nil, kit.ParseIntoRpcError(svcErr)
 	}

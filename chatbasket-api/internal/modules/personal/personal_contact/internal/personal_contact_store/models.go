@@ -141,13 +141,13 @@ type MessageHistory struct {
 }
 
 type MessageSyncAction struct {
-	ID                 uuid.UUID `json:"id"`
-	UserID             uuid.UUID `json:"user_id"`
-	ActionType         string    `json:"action_type"`
-	Payload            []byte    `json:"payload"`
-	DeliveredToPrimary bool      `json:"delivered_to_primary"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
+	ActionType      string    `json:"action_type"`
+	Payload         []byte    `json:"payload"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	TargetSessionID uuid.UUID `json:"target_session_id"`
 }
 
 type PendingUpload struct {

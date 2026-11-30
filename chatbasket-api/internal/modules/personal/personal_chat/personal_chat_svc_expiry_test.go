@@ -738,7 +738,7 @@ func TestUnsendMessage_ExpiredMessage_CompletelyRejected(t *testing.T) {
 	// ZERO queries to chats table because all messages are expired!
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{expiredMsgID.String()},
-	}, callerID, true)
+	}, callerID, uuid.New())
 
 	require.NoError(t, err)
 	assert.Equal(t, uuid.Nil, out.ChatID, "targetChatID must be Nil when all messages are expired")
@@ -805,7 +805,7 @@ func TestUnsendMessage_AlreadyTrue_TriggersFileCleanup(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{alreadyUnsentMsgID.String()},
-	}, callerID, true)
+	}, callerID, uuid.New())
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -851,6 +851,7 @@ func TestUnsendMessage_EligibleWithFile_TransactionalOutboxFileCleanup(t *testin
 	}
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	targetChatID := uuid.New()
 	recipientID := uuid.New()
 	msgID := uuid.New()
@@ -883,11 +884,13 @@ func TestUnsendMessage_EligibleWithFile_TransactionalOutboxFileCleanup(t *testin
 		WithArgs(msgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// 3. CreateSyncAction (recipient)
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), recipientID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), recipientID, "unsend", []byte("{}"), false, now, now))
+	// 3. CreateUnsendSyncActions (sender + recipient)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), recipientID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// 4. UpdateChatUnsendPreview
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*WHERE\s+id = \$1\s+AND last_message_id = \$2`).
@@ -906,7 +909,7 @@ func TestUnsendMessage_EligibleWithFile_TransactionalOutboxFileCleanup(t *testin
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{msgID.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -943,6 +946,7 @@ func TestUnsendMessage_BatchFiles_BatchPendingUploadAndBatchClearFileFields(t *t
 	}
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	targetChatID := uuid.New()
 	recipientID := uuid.New()
 
@@ -985,12 +989,14 @@ func TestUnsendMessage_BatchFiles_BatchPendingUploadAndBatchClearFileFields(t *t
 			AddRow(eligMsg1).
 			AddRow(eligMsg2))
 
-	// Single sync action for recipient with batch payload
+	// Sync action fanouts for sender and recipient with batch payload
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	recipientPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), recipientID, "unsend", recipientPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), recipientID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", recipientPayloadArg, recipientID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// Single-pass batch chat preview update
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = ANY\(\$2::uuid\[\]\)`).
@@ -1009,7 +1015,7 @@ func TestUnsendMessage_BatchFiles_BatchPendingUploadAndBatchClearFileFields(t *t
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{alreadyMsgID.String(), eligMsg1.String(), eligMsg2.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -1084,6 +1090,7 @@ func TestUnsendMessage_AsyncGoroutineBatchCleanup_PartialFailureLeavesFailedFile
 	}
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	targetChatID := uuid.New()
 	recipientID := uuid.New()
 
@@ -1124,12 +1131,14 @@ func TestUnsendMessage_AsyncGoroutineBatchCleanup_PartialFailureLeavesFailedFile
 			AddRow(msg1ID).
 			AddRow(msg2ID))
 
-	// Single sync action for recipient with batch payload
+	// Sync action fanouts for sender and recipient with batch payload
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	recipientPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), recipientID, "unsend", recipientPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), recipientID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", recipientPayloadArg, recipientID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// Single-pass batch chat preview update
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = ANY\(\$2::uuid\[\]\)`).
@@ -1148,7 +1157,7 @@ func TestUnsendMessage_AsyncGoroutineBatchCleanup_PartialFailureLeavesFailedFile
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{msg1ID.String(), msg2ID.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)

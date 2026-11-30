@@ -38,7 +38,7 @@ func TestUnsendMessage_RejectsMixedChat(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{msg1.String(), msg2.String()},
-	}, callerID, true)
+	}, callerID, uuid.New())
 
 	require.Error(t, err)
 	assert.Empty(t, out.AcknowledgedIDs)
@@ -68,6 +68,7 @@ func TestUnsendMessage_SmoothPartialAndExcludesAlreadyTrueFromSSE(t *testing.T) 
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 
@@ -103,11 +104,13 @@ func TestUnsendMessage_SmoothPartialAndExcludesAlreadyTrueFromSSE(t *testing.T) 
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// Sync action for recipient
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	// Sync actions for sender (excluding caller session) and recipient (all sessions)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// Preview update
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = \$2`).
@@ -126,7 +129,7 @@ func TestUnsendMessage_SmoothPartialAndExcludesAlreadyTrueFromSSE(t *testing.T) 
 			nonExistentMsgID.String(),
 			alreadyReadMsgID.String(),
 		},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -149,13 +152,14 @@ func TestUnsendMessage_SmoothPartialAndExcludesAlreadyTrueFromSSE(t *testing.T) 
 // TestUnsendMessage_ConnectHandlerIntegration verifies that the ConnectRPC handler returns
 // UnsendMessageResponse with AcknowledgedCount and AcknowledgedMessageIds instead of StatusOkay.
 
-// TestUnsendMessage_SyncActions_SecondaryCaller verifies that:
-// 1. If caller is secondary (isPrimary = false), a sync action is created for the caller AND for the recipient.
-// 2. For the recipient, a sync action is ALWAYS created.
-func TestUnsendMessage_SyncActions_SecondaryCaller(t *testing.T) {
+// TestUnsendMessage_SyncActions_CallerAndRecipientFanout verifies that:
+// 1. Sync actions are fanned out to the caller's other active sessions (excluding callerSessionID).
+// 2. Sync actions are fanned out to all active sessions of the recipient.
+func TestUnsendMessage_SyncActions_CallerAndRecipientFanout(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 	eligibleMsgID := uuid.New()
@@ -181,17 +185,15 @@ func TestUnsendMessage_SyncActions_SecondaryCaller(t *testing.T) {
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// 1. Sync action for secondary CALLER (since isPrimary = false)
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), callerID.UuidUserId, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), callerID.UuidUserId, "unsend", []byte("{}"), false, now, now))
+	// 1. Sync action for caller (excluding callerSessionID)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-	// 2. Sync action for RECIPIENT (always created)
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	// 2. Sync action for RECIPIENT (all active sessions)
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'`).
 		WithArgs(targetChatID, &eligibleMsgID).
@@ -201,10 +203,9 @@ func TestUnsendMessage_SyncActions_SecondaryCaller(t *testing.T) {
 		WithArgs(otherUserID, int32(1), targetChatID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// isPrimary = false
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{eligibleMsgID.String()},
-	}, callerID, false)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -221,6 +222,7 @@ func TestUnsendMessage_ChatComesFromMessageRows(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	actualChatID := uuid.New()
 	eligibleMsgID := uuid.New()
@@ -249,11 +251,13 @@ func TestUnsendMessage_ChatComesFromMessageRows(t *testing.T) {
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// Sync action for recipient
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	// Sync actions for sender and recipient
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'`).
 		WithArgs(actualChatID, &eligibleMsgID).
@@ -265,7 +269,7 @@ func TestUnsendMessage_ChatComesFromMessageRows(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{eligibleMsgID.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, actualChatID, out.ChatID)
@@ -276,12 +280,13 @@ func TestUnsendMessage_ChatComesFromMessageRows(t *testing.T) {
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
-// TestUnsendMessage_SyncActionError_FailsTransactionAndAborts verifies that if CreateSyncAction fails,
+// TestUnsendMessage_SyncActionError_FailsTransactionAndAborts verifies that if CreateUnsendSyncActions fails,
 // UnsendMessageHandler aborts immediately and returns a server_error instead of swallowing the failure.
 func TestUnsendMessage_SyncActionError_FailsTransactionAndAborts(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 	eligibleMsgID := uuid.New()
@@ -311,16 +316,19 @@ func TestUnsendMessage_SyncActionError_FailsTransactionAndAborts(t *testing.T) {
 		WithArgs(eligibleMsgID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// 5. CreateSyncAction for recipient FAILS with DB error
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", pgxmock.AnyArg()).
+	// 5. CreateUnsendSyncActions for sender succeeds, then recipient FAILS with DB error
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), otherUserID, (*uuid.UUID)(nil)).
 		WillReturnError(errors.New("sync action insert failed"))
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{eligibleMsgID.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
-	require.Error(t, err, "UnsendMessageHandler must return an error when CreateSyncAction fails")
+	require.Error(t, err, "UnsendMessageHandler must return an error when CreateUnsendSyncActions fails")
 	assert.Empty(t, out.AcknowledgedIDs, "outcome must be empty on failure")
 	assert.Equal(t, uuid.Nil, out.ChatID)
 	assert.NoError(t, mock.ExpectationsWereMet())
@@ -329,14 +337,15 @@ func TestUnsendMessage_SyncActionError_FailsTransactionAndAborts(t *testing.T) {
 // TestUnsendMessage_MultiMessage_SinglePassBatch verifies that a batch with multiple eligible messages
 // executes in a single pass (vectorized SQL) instead of an N+1 loop:
 // - 1 batch UPDATE messages ... WHERE id = ANY(...) RETURNING id
-// - 1 CreateSyncAction for sender carrying all newly unsent IDs
-// - 1 CreateSyncAction for recipient carrying all newly unsent IDs
+// - 1 CreateUnsendSyncActions for sender carrying all newly unsent IDs
+// - 1 CreateUnsendSyncActions for recipient carrying all newly unsent IDs
 // - 1 batch UPDATE chats preview WHERE last_message_id = ANY(...)
 // - 1 UPDATE chats decrement with Amount = len(newlyUnsentIDs)
 func TestUnsendMessage_MultiMessage_SinglePassBatch(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 
@@ -375,19 +384,17 @@ func TestUnsendMessage_MultiMessage_SinglePassBatch(t *testing.T) {
 			AddRow(m2).
 			AddRow(m3))
 
-	// 5. Single Sync Action for sender (since isPrimary = false) carrying ALL 3 IDs
+	// 5. Single Sync Action fanout for sender (excluding callerSessionID) carrying ALL 3 IDs
 	senderPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), callerID.UuidUserId, "unsend", senderPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), callerID.UuidUserId, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", senderPayloadArg, callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-	// 6. Single Sync Action for recipient carrying ALL 3 IDs
+	// 6. Single Sync Action fanout for recipient carrying ALL 3 IDs
 	recipientPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", recipientPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", recipientPayloadArg, otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// 7. Single-pass batch chat preview update
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = ANY\(\$2::uuid\[\]\)`).
@@ -399,10 +406,9 @@ func TestUnsendMessage_MultiMessage_SinglePassBatch(t *testing.T) {
 		WithArgs(otherUserID, int32(3), targetChatID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	// Execute with isPrimary = false
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{m1.String(), m2.String(), m3.String()},
-	}, callerID, false)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)
@@ -431,6 +437,7 @@ func TestUnsendMessage_AcknowledgedIDsFollowRequestOrder(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	recipientID := uuid.New()
 	chatID := uuid.New()
 
@@ -467,12 +474,14 @@ func TestUnsendMessage_AcknowledgedIDsFollowRequestOrder(t *testing.T) {
 			AddRow(newID2).
 			AddRow(newID1))
 
-	// Recipient sync action (primary caller): the payload must be request-ordered.
+	// Sender and recipient sync action fanouts: the payload must be request-ordered.
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	recipientPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), recipientID, "unsend", recipientPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), recipientID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", recipientPayloadArg, recipientID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// Preview uses the raw RETURNING order; only the response and payload order matter here.
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = ANY\(\$2::uuid\[\]\)`).
@@ -487,7 +496,7 @@ func TestUnsendMessage_AcknowledgedIDsFollowRequestOrder(t *testing.T) {
 		// Request: already-unsent, newly unsent, missing, newly unsent, then a
 		// duplicate of newID1.
 		MessageIDs: []string{alreadyID.String(), newID1.String(), missingID.String(), newID2.String(), newID1.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{alreadyID.String(), newID1.String(), newID2.String()}, out.AcknowledgedIDs)
@@ -544,7 +553,7 @@ func TestUnsendMessage_RetryOnlyPathSkipsMessageUpdate(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{msgID.String()},
-	}, callerID, true)
+	}, callerID, uuid.New())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{msgID.String()}, out.AcknowledgedIDs)
@@ -560,6 +569,7 @@ func TestUnsendMessage_PartialBatchRaceRecheckIsOneBatchQuery(t *testing.T) {
 	mock, svc := newChatMockSvc(t, false)
 
 	callerID := kit.UserId{UuidUserId: uuid.New(), StringUserId: uuid.New().String()}
+	callerSessionID := uuid.New()
 	otherUserID := uuid.New()
 	targetChatID := uuid.New()
 
@@ -601,12 +611,14 @@ func TestUnsendMessage_PartialBatchRaceRecheckIsOneBatchQuery(t *testing.T) {
 			AddRow(m2, targetChatID, callerID.UuidUserId, otherUserID, "unsent", nil, false, futureExpiry).
 			AddRow(m3, targetChatID, callerID.UuidUserId, otherUserID, "text", nil, true, futureExpiry))
 
-	// 5. One recipient sync action for the only newly unsent message (primary caller).
+	// 5. Sender and recipient sync action fanouts for the only newly unsent message.
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", pgxmock.AnyArg(), callerID.UuidUserId, &callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 	recipientPayloadArg := &capturedArgument{}
-	mock.ExpectQuery(`(?s)INSERT INTO message_sync_actions`).
-		WithArgs(pgxmock.AnyArg(), otherUserID, "unsend", recipientPayloadArg).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "action_type", "payload", "delivered_to_primary", "created_at", "updated_at"}).
-			AddRow(uuid.New(), otherUserID, "unsend", []byte("{}"), false, now, now))
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions`).
+		WithArgs("unsend", recipientPayloadArg, otherUserID, (*uuid.UUID)(nil)).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 	// 6. Preview + decrement for the one newly unsent message.
 	mock.ExpectExec(`(?s)UPDATE chats\s+SET.*p1_last_message_content = 'Message unsent'.*WHERE\s+id = \$1\s+AND last_message_id = \$2`).
@@ -619,7 +631,7 @@ func TestUnsendMessage_PartialBatchRaceRecheckIsOneBatchQuery(t *testing.T) {
 
 	out, err := svc.UnsendMessageHandler(context.Background(), &UnsendMessagePayload{
 		MessageIDs: []string{m1.String(), m2.String(), m3.String()},
-	}, callerID, true)
+	}, callerID, callerSessionID)
 
 	require.NoError(t, err)
 	assert.Equal(t, targetChatID, out.ChatID)

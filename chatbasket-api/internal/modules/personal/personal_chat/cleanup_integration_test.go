@@ -23,7 +23,7 @@ func TestCleanupDatabaseOnlyIntegration(t *testing.T) {
 	// 1. Connect to database
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		t.Fatalf("Failed to connect to Neon DB: %v", err)
+		t.Fatalf("Failed to connect to database: %v", err)
 	}
 	defer pool.Close()
 
@@ -218,9 +218,9 @@ func TestCleanupDatabaseOnlyIntegration(t *testing.T) {
 	}
 	syncActionBlockedPayload := string(syncActionBlockedBytes)
 	_, err = pool.Exec(ctx, `
-		INSERT INTO message_sync_actions (id, user_id, action_type, payload, delivered_to_primary, created_at, updated_at) 
-		VALUES ($1, $2, 'unsend', $3::jsonb, false, now(), now())`,
-		syncActionBlockedID, blockerID, syncActionBlockedPayload)
+		INSERT INTO message_sync_actions (id, user_id, target_session_id, action_type, payload, created_at, updated_at) 
+		VALUES ($1, $2, $3, 'unsend', $4::jsonb, now(), now())`,
+		syncActionBlockedID, blockerID, sessionID, syncActionBlockedPayload)
 	if err != nil {
 		t.Fatalf("Failed to insert blocked sync action: %v", err)
 	}
@@ -233,9 +233,9 @@ func TestCleanupDatabaseOnlyIntegration(t *testing.T) {
 	}
 	syncActionOldPayload := string(syncActionOldBytes)
 	_, err = pool.Exec(ctx, `
-		INSERT INTO message_sync_actions (id, user_id, action_type, payload, delivered_to_primary, created_at, updated_at) 
-		VALUES ($1, $2, 'unsend', $3::jsonb, false, now(), now())`,
-		syncActionOldID, blockerID, syncActionOldPayload)
+		INSERT INTO message_sync_actions (id, user_id, target_session_id, action_type, payload, created_at, updated_at) 
+		VALUES ($1, $2, $3, 'unsend', $4::jsonb, now(), now())`,
+		syncActionOldID, blockerID, sessionID, syncActionOldPayload)
 	if err != nil {
 		t.Fatalf("Failed to insert old sync action: %v", err)
 	}
@@ -465,7 +465,7 @@ func TestCleanupDatabaseOnlyCancellation(t *testing.T) {
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		t.Fatalf("Failed to connect to Neon DB: %v", err)
+		t.Fatalf("Failed to connect to database: %v", err)
 	}
 	defer pool.Close()
 

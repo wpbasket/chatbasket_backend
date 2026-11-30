@@ -527,7 +527,12 @@ func TestDeleteMessageForMe_TriggersAsyncRelayCleanup(t *testing.T) {
 			true, true, false, false,
 		))
 
-	_, err = svc.DeleteMessageForMe(context.Background(), []uuid.UUID{messageID}, userID, true)
+	callerSessionID := uuid.New()
+	mock.ExpectExec(`(?s)INSERT INTO message_sync_actions.*FROM sessions\s+s\s+CROSS JOIN unnest`).
+		WithArgs([]string{mustSyncPayload(t, chatID.String(), messageID.String())}, userID.UuidUserId, callerSessionID).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+
+	_, err = svc.DeleteMessageForMe(context.Background(), []uuid.UUID{messageID}, userID, callerSessionID)
 	require.NoError(t, err)
 
 	// The background goroutine must reach deleteMessageFromRelay. Pool is nil in
